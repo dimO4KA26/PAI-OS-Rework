@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal, get_app_settings, get_session, require_owner_tg
@@ -18,11 +18,28 @@ router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
 TaskTab = Literal["active", "someday", "done", "overdue"]
 
 
+def _clean_title(value: object) -> object:
+    """Trim surrounding whitespace and reject whitespace-only titles."""
+    if value is None:
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title must not be blank")
+        return cleaned
+    return value
+
+
 class TaskCreate(BaseModel):
     title: str = Field(min_length=1, max_length=512)
     description: str | None = None
     due_at: datetime | None = None
     due_source: DueSource | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: object) -> object:
+        return _clean_title(value)
 
 
 class TaskUpdate(BaseModel):
@@ -30,6 +47,11 @@ class TaskUpdate(BaseModel):
     description: str | None = None
     due_at: datetime | None = None
     due_source: DueSource | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: object) -> object:
+        return _clean_title(value)
 
 
 class TaskReschedule(BaseModel):

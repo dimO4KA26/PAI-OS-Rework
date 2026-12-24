@@ -9,7 +9,7 @@ from sqlalchemy import select
 from app.ai import AIConfigurationError, AIProviderError, AIResponse, AIRole
 from app.core.config import Settings
 from app.core.time import UTC, local_today, start_of_local_day
-from app.db import DailySummary, ScreenTimeReport, session_scope
+from app.db import DailySummary, Device, ScreenTimeReport, session_scope
 from app.db.repositories import UserRepository
 from app.main import create_app
 from app.services.habits import HabitService
@@ -81,9 +81,12 @@ async def test_today_percent_screen_time_and_habits(database):
         assert summary["tasks_total"] == 2
         assert summary["tasks_done"] == 1
         assert summary["percent_done"] == 50.0
+        # seed_today sends two iOS snapshots for the same device (4091 at an
+        # earlier insert, 909 later with the same collected_at): only the
+        # freshest one (collected_at DESC, id DESC) counts towards today.
         assert summary["screen_time"] == {
-            "total_seconds": 5000,
-            "reports_count": 2,
+            "total_seconds": 909,
+            "reports_count": 1,
             "has_data": True,
         }
         assert summary["habits_total"] == 2
@@ -91,6 +94,95 @@ async def test_today_percent_screen_time_and_habits(database):
         assert summary["ai_summary"] is None
         assert summary["ai_cached"] is False
         assert summary["ai_stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_today_screen_time_latest_per_device_only(database):
+    """2 iPhone snapshots + 1 Windows snapshot: only the latest iPhone counts."""
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        iphone = Device(user_id=owner.id, name="iPhone", platform="ios")
+        session.add(iphone)
+        await session.flush()
+        iphone_id = iphone.id
+        early = datetime(2026, 12, 24, 6, 0, tzinfo=UTC)
+        same_moment = datetime(2026, 12, 24, 7, 0, tzinfo=UTC)
+        for collected_at, seconds in ((early, 1000), (same_moment, 2500), (same_moment, 3000)):
+            # The last iPhone row wins: same collected_at, higher id.
+            session.add(
+                ScreenTimeReport(
+                    user_id=owner.id,
+                    device_id=iphone_id,
+                    platform="ios",
+                    collected_at=collected_at,
+                    local_date=TODAY,
+                    reported_total_seconds=seconds,
+                    computed_apps_total_seconds=seconds,
+                    discrepancy_seconds=0,
+                    apps=[],
+                )
+            )
+        session.add(
+            ScreenTimeReport(
+                user_id=owner.id,
+                device_id=None,
+                platform="windows",
+                collected_at=datetime(2026, 12, 24, 6, 30, tzinfo=UTC),
+                local_date=TODAY,
+                reported_total_seconds=2000,
+                computed_apps_total_seconds=2000,
+                discrepancy_seconds=0,
+                apps=[],
+            )
+        )
+        await session.flush()
+
+        summary = await TodaySummaryService(session).get_summary(owner.id, now=NOW)
+        assert summary["screen_time"] == {
+            "total_seconds": 5000,  # latest iPhone 3000 + Windows 2000
+            "reports_count": 2,
+            "has_data": True,
+        }
+        first_version = summary["data_version"]
+
+        # An older superseded snapshot must not change the total or version.
+        session.add(
+            ScreenTimeReport(
+                user_id=owner.id,
+                device_id=iphone_id,
+                platform="ios",
+                collected_at=datetime(2026, 12, 24, 5, 0, tzinfo=UTC),
+                local_date=TODAY,
+                reported_total_seconds=7777,
+                computed_apps_total_seconds=7777,
+                discrepancy_seconds=0,
+                apps=[],
+            )
+        )
+        await session.flush()
+        summary = await TodaySummaryService(session).get_summary(owner.id, now=NOW)
+        assert summary["screen_time"]["total_seconds"] == 5000
+        assert summary["data_version"] == first_version
+
+        # A fresher iPhone snapshot replaces the previous one and bumps version.
+        session.add(
+            ScreenTimeReport(
+                user_id=owner.id,
+                device_id=iphone_id,
+                platform="ios",
+                collected_at=datetime(2026, 12, 24, 7, 45, tzinfo=UTC),
+                local_date=TODAY,
+                reported_total_seconds=4000,
+                computed_apps_total_seconds=4000,
+                discrepancy_seconds=0,
+                apps=[],
+            )
+        )
+        await session.flush()
+        summary = await TodaySummaryService(session).get_summary(owner.id, now=NOW)
+        assert summary["screen_time"]["total_seconds"] == 6000
+        assert summary["screen_time"]["reports_count"] == 2
+        assert summary["data_version"] != first_version
 
 
 @pytest.mark.asyncio

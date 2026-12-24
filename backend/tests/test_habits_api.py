@@ -110,6 +110,36 @@ async def test_archive_habit_keeps_history_but_leaves_active_list(database):
 
 
 @pytest.mark.asyncio
+async def test_calendar_ignores_archived_habits_no_percent_over_100(database):
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        service = HabitService(session)
+        keep = await service.create_habit(owner.id, "Активная")
+        drop = await service.create_habit(owner.id, "Архивная")
+        # Day 1: both done. Day 2: only the soon-to-be-archived one. Day 3: only active.
+        for habit in (keep, drop):
+            await service.set_checkin(habit.id, owner.id, date(2026, 12, 1), True)
+        await service.set_checkin(drop.id, owner.id, date(2026, 12, 2), True)
+        await service.set_checkin(keep.id, owner.id, date(2026, 12, 3), True)
+
+        await service.archive_habit(drop.id, owner.id)
+
+        calendar = await service.calendar(owner.id, "2026-12")
+        assert calendar["total_active"] == 1
+        by_date = {day["date"]: day for day in calendar["days"]}
+        assert by_date["2026-12-01"] == {
+            "date": "2026-12-01",
+            "completed": 1,
+            "total": 1,
+            "percent": 100.0,
+        }
+        assert by_date["2026-12-02"]["completed"] == 0
+        assert by_date["2026-12-02"]["percent"] == 0.0
+        assert by_date["2026-12-03"]["completed"] == 1
+        assert all(day["percent"] <= 100 for day in calendar["days"])
+
+
+@pytest.mark.asyncio
 async def test_habits_api_crud_checkin_calendar_notes(database, sign_init_data):
     app = make_app(database)
     headers = owner_headers(sign_init_data)

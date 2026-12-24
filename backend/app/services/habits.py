@@ -110,11 +110,15 @@ class HabitService:
             year, month_number = today.year, today.month
             last_day_number = calendar_module.monthrange(year, month_number)[1]
             first, last = date(year, month_number, 1), date(year, month_number, last_day_number)
-        total_active = await self.repository.count_active(user_id)
+        active_habits = await self.repository.list_for_user(user_id, active_only=True)
+        active_ids = {habit.id for habit in active_habits}
+        total_active = len(active_ids)
         checkins = await self.repository.list_checkins_between(user_id, first, last)
         done_by_day: dict[date, set[int]] = {}
         for checkin in checkins:
-            if checkin.completed:
+            # Archived habits keep their history in the DB, but they must not
+            # inflate past days above the current active total (no >100%).
+            if checkin.completed and checkin.habit_id in active_ids:
                 done_by_day.setdefault(checkin.date, set()).add(checkin.habit_id)
         days = []
         current = first

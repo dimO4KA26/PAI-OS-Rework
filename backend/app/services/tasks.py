@@ -66,12 +66,20 @@ class TaskService:
             raise TaskNotFoundError(f"Task {task_id} not found")
         return task
 
-    async def _cancel_and_reschedule_reminder(self, task, *, now: datetime | None = None) -> None:
+    async def _cancel_and_reschedule_reminder(
+        self, task, *, now: datetime | None = None, only_future_due: bool = False
+    ) -> None:
         # Rule from AGENTS.md: when reminders are rebuilt, cancel the old
         # pending ones first, then optionally schedule a new one.
-        await self.repository.cancel_pending_reminders(task.id, now=now)
-        if task.due_at is not None and task.status != "done" and task.deleted_at is None:
-            await self.repository.add_reminder(task.id, task.due_at)
+        moment = to_utc(now) if now is not None else utc_now()
+        await self.repository.cancel_pending_reminders(task.id, now=moment)
+        if task.due_at is None or task.status == "done" or task.deleted_at is not None:
+            return
+        if only_future_due and to_utc(task.due_at) <= moment:
+            # Reopening an already overdue task: a past reminder is useless,
+            # so leave it without a pending reminder instead of firing late.
+            return
+        await self.repository.add_reminder(task.id, task.due_at)
 
     async def update_task(
         self,
@@ -130,7 +138,7 @@ class TaskService:
         task = await self.get_task(task_id, user_id)
         task.status = "active"
         task.completed_at = None
-        await self._cancel_and_reschedule_reminder(task, now=now)
+        await self._cancel_and_reschedule_reminder(task, now=now, only_future_due=True)
         await self.session.flush()
         return task
 

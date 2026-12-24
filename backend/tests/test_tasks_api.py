@@ -125,6 +125,30 @@ async def test_done_and_reopen_and_someday_never_overdue(database):
 
 
 @pytest.mark.asyncio
+async def test_reopen_past_due_creates_no_pending_reminder(database):
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        service = TaskService(session)
+        past_due = WINTER_START - timedelta(hours=2)
+        future_due = WINTER_START + timedelta(days=2)
+        overdue_task = await service.create_task(owner.id, "overdue", due_at=past_due)
+        future_task = await service.create_task(owner.id, "future", due_at=future_due)
+
+        for task in (overdue_task, future_task):
+            await service.complete_task(task.id, owner.id, now=WINTER_NOW)
+            assert [r for r in await reminders_for(session, task.id) if r.status == "pending"] == []
+
+        reopened = await service.reopen_task(overdue_task.id, owner.id, now=WINTER_NOW)
+        assert reopened.due_at == past_due
+        reminders = await reminders_for(session, overdue_task.id)
+        assert [r for r in reminders if r.status == "pending"] == []
+
+        await service.reopen_task(future_task.id, owner.id, now=WINTER_NOW)
+        pending = [r for r in await reminders_for(session, future_task.id) if r.status == "pending"]
+        assert len(pending) == 1 and pending[0].remind_at == future_due
+
+
+@pytest.mark.asyncio
 async def test_reschedule_cancels_old_pending_reminders(database):
     async with session_scope(database) as session:
         owner = await UserRepository(session).get_or_create(123)
@@ -267,6 +291,38 @@ async def test_tasks_api_crud_tabs_and_auth(database, sign_init_data):
         assert deleted.status_code == 204
         assert (await client.get(f"/api/v1/tasks/{someday_id}", headers=headers)).status_code == 404
         assert (await client.get("/api/v1/tasks?tab=bogus", headers=headers)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_tasks_api_rejects_blank_titles(database, sign_init_data):
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for blank in ("   ", "\t\n "):
+            response = await client.post("/api/v1/tasks", json={"title": blank}, headers=headers)
+            assert response.status_code == 422
+        assert (await client.get("/api/v1/tasks?tab=active", headers=headers)).json() == []
+
+        created = await client.post(
+            "/api/v1/tasks", json={"title": "  Нормальная задача  "}, headers=headers
+        )
+        assert created.status_code == 201
+        assert created.json()["title"] == "Нормальная задача"
+        task_id = created.json()["id"]
+
+        blank_patch = await client.patch(
+            f"/api/v1/tasks/{task_id}", json={"title": "   "}, headers=headers
+        )
+        assert blank_patch.status_code == 422
+        unchanged = await client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+        assert unchanged.json()["title"] == "Нормальная задача"
+
+        trimmed_patch = await client.patch(
+            f"/api/v1/tasks/{task_id}", json={"title": "  Новое название "}, headers=headers
+        )
+        assert trimmed_patch.status_code == 200
+        assert trimmed_patch.json()["title"] == "Новое название"
 
 
 class TaskClassificationRouter:

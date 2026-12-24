@@ -43,6 +43,34 @@ def _iso(value: object) -> str | None:
     return None
 
 
+def _report_device_key(report: ScreenTimeReport) -> tuple[str, object]:
+    """Group key for one physical device/source of a screen-time report."""
+    if report.device_id is not None:
+        return ("device", report.device_id)
+    platform = (report.platform or "").strip().lower()
+    if platform:
+        return ("platform", platform)
+    return ("unknown", None)
+
+
+def _latest_reports_by_device(reports: list[ScreenTimeReport]) -> list[ScreenTimeReport]:
+    """Keep only the freshest report per device (collected_at DESC, id DESC).
+
+    Devices send cumulative snapshots during the day, so summing every
+    report would count the same screen time several times. When the same
+    device also has ``device_id`` set, that id wins over ``platform``.
+    """
+    ordered = sorted(
+        reports,
+        key=lambda report: (to_utc(report.collected_at), report.id),
+        reverse=True,
+    )
+    latest: dict[tuple[str, object], ScreenTimeReport] = {}
+    for report in ordered:
+        latest.setdefault(_report_device_key(report), report)
+    return sorted(latest.values(), key=lambda report: report.id)
+
+
 class TodaySummaryService:
     def __init__(
         self,
@@ -71,16 +99,23 @@ class TodaySummaryService:
         tasks_total = len(tasks)
         percent_done = round(tasks_done * 100 / tasks_total, 2) if tasks_total else 0.0
 
-        reports = list(
+        all_reports = list(
             (
                 await self.session.scalars(
-                    select(ScreenTimeReport).where(
+                    select(ScreenTimeReport)
+                    .where(
                         ScreenTimeReport.user_id == user_id,
                         ScreenTimeReport.local_date == today,
+                    )
+                    .order_by(
+                        ScreenTimeReport.collected_at.desc(),
+                        ScreenTimeReport.id.desc(),
                     )
                 )
             ).all()
         )
+        # Only the latest snapshot per device counts towards today's total.
+        reports = _latest_reports_by_device(all_reports)
         screen_total = sum(int(report.reported_total_seconds) for report in reports)
 
         habit_repository = HabitRepository(self.session)
@@ -138,9 +173,14 @@ class TodaySummaryService:
                 ),
                 key=lambda item: item["habit_id"],
             ),
+            # Only the counted (latest per device) reports feed the version:
+            # a superseded snapshot must not invalidate the cached summary.
             "screen_time": [
                 {
                     "id": report.id,
+                    "device_id": report.device_id,
+                    "platform": report.platform,
+                    "collected_at": _iso(report.collected_at),
                     "reported_total_seconds": int(report.reported_total_seconds),
                     "updated_at": _iso(report.updated_at),
                 }
