@@ -78,13 +78,13 @@
 
 \## Этап 6 — Тренировки и ИИ-тренер (`feat/workouts`)
 
-\- \[ ] CRUD `exercises` (`weight\_mode`, `muscle\_group`, `movement\_pattern`) + `workout\_sessions` (`rir`, `sleep\_hours`, `sleep\_quality`, `notes`).
+\- \[x] CRUD `exercises` (`weight\_mode`, `muscle\_group`, `movement\_pattern`) + `workout\_sessions` (`rir`, `sleep\_hours`, `sleep\_quality`, `notes`).
 
-\- \[ ] Детерминированный модуль `core/workouts.py` (рабочие подходы по группам, тоннаж/объём, `pull:push`, дельты к 2–3 прошлым сессиям).
+\- \[x] Детерминированный модуль `core/workouts.py` (рабочие подходы по группам, тоннаж/объём, `pull:push`, дельты к 2–3 прошлым сессиям).
 
-\- \[ ] Интеграция точного 4-пунктового промпта ИИ-тренера из `AGENTS.md`.
+\- \[x] Интеграция точного 4-пунктового промпта ИИ-тренера из `AGENTS.md`.
 
-\- \[ ] Тесты расчётов объёма, прогрессии и `pull:push`.
+\- \[x] Тесты расчётов объёма, прогрессии и `pull:push`.
 
 
 
