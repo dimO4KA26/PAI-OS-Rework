@@ -30,11 +30,11 @@
 
 \## Этап 2 — Ролевой ИИ-роутер и воркеры (`feat/ai-and-workers`)
 
-\- \[ ] Реализовать ролевой AI-роутер (`text`, `audio`, `vision`, `search`) с Gemini Flash + Groq Whisper + OpenAI-compatible fallback (поддерживает OpenRouter и опциональный OmniRoute URL), retry/backoff и логированием сработавшего провайдера.
+\- \[x] Реализовать ролевой AI-роутер (`text`, `audio`, `vision`, `search`) с Gemini Flash + Groq Whisper + OpenAI-compatible fallback (поддерживает OpenRouter и опциональный OmniRoute URL), retry/backoff и логированием сработавшего провайдера.
 
-\- \[ ] Атомарные `capture\_worker` (`source != 'video'`) и `video\_worker` (`source == 'video'`, `VIDEO\_CONCURRENCY=1`, `asyncio.to\_thread`), запуск обоих в `lifespan`, scheduler 60 сек.
+\- \[x] Атомарные `capture\_worker` (`source != 'video'`) и `video\_worker` (`source == 'video'`, `VIDEO\_CONCURRENCY=1`, `asyncio.to\_thread`), запуск обоих в `lifespan`, scheduler 60 сек.
 
-\- \[ ] Тесты: переключение на fallback при 429, атомарный захват задач, SSRF отказ при `url=None`.
+\- \[x] Тесты: переключение на fallback при 429, атомарный захват задач, SSRF отказ при `url=None`.
 
 
 
