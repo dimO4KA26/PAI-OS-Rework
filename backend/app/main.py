@@ -1,5 +1,6 @@
 """FastAPI application entry point."""
 
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -15,13 +16,17 @@ from app.api import (
     screen_time,
     tasks,
     today,
+    webhook,
     workouts,
 )
+from app.bot.app import TelegramBotApp
 from app.core.config import Settings, get_settings
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, mask_secrets
 from app.core.version import get_build_info
 from app.db.engine import create_engine, create_session_factory, ensure_database_directory
 from app.workers.manager import WorkerManager
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -30,6 +35,11 @@ def create_app(
 ) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings)
+
+    def _build_bot(factory, ai_router: AIRouter | None = None) -> TelegramBotApp | None:
+        if not settings.telegram_bot_token:
+            return None
+        return TelegramBotApp(settings, factory, ai_router)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -42,23 +52,39 @@ def create_app(
             application.state.session_factory = session_factory
         application.state.build_info = await get_build_info()
         router = AIRouter(settings)
-        manager = WorkerManager(application.state.session_factory, settings, router)
+        if application.state.bot is None:
+            application.state.bot = _build_bot(application.state.session_factory, router)
+        bot = application.state.bot
+        if bot is not None:
+            bot.ai_router = router
+        manager = WorkerManager(
+            application.state.session_factory, settings, router, bot_app=bot
+        )
         application.state.ai_router = router
         application.state.worker_manager = manager
         try:
             await manager.recover_stale_captures()
+            if bot is not None and bot.gateway is not None:
+                try:
+                    await bot.setup_webhook()
+                except Exception as exc:
+                    logger.warning("Telegram webhook setup skipped: %s", mask_secrets(str(exc)))
             manager.start()
             yield
         finally:
             await manager.stop()
             await router.aclose()
+            if bot is not None:
+                await bot.close()
             if engine is not None:
                 await engine.dispose()
 
     application = FastAPI(title="Personal AI OS", lifespan=lifespan)
     application.state.settings = settings
+    application.state.bot = None
     if session_factory is not None:
         application.state.session_factory = session_factory
+        application.state.bot = _build_bot(session_factory)
     application.include_router(health.router)
     application.include_router(devices.router)
     application.include_router(tasks.router)
@@ -69,6 +95,7 @@ def create_app(
     application.include_router(captures.router)
     application.include_router(workouts.exercises_router)
     application.include_router(workouts.sessions_router)
+    application.include_router(webhook.router)
     return application
 
 
