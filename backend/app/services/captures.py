@@ -14,18 +14,38 @@ from app.ai import AIConfigurationError, AIResponse, AIRole, AIRouter, ImageInpu
 from app.core.logging import mask_secrets
 from app.core.net import async_validate_external_url
 from app.core.paths import async_validate_capture_path
-from app.core.time import to_utc
+from app.core.time import DEFAULT_TIMEZONE, to_utc, utc_now
 from app.db.models import Capture
 from app.db.repositories import EntryRepository, HabitRepository, TaskRepository
 
 logger = logging.getLogger(__name__)
 
 CLASSIFICATION_PROMPT = (
-    "Классифицируй ввод пользователя. Верни только JSON с полями kind, title, summary, due_at. "
+    "Классифицируй ввод пользователя. Верни только JSON с полями "
+    "kind, title, summary, due_at, due_source. "
     "kind: entry, task, habit, movie или product. "
-    "Если срок не назван явно, due_at должен быть null. "
-    "Не выдумывай факты; используй только ввод пользователя."
+    "due_at — конкретный срок в ISO 8601 с часовым поясом Europe/Chisinau "
+    "(текущее время указано ниже) или null. "
+    "due_source: 'explicit', если пользователь сам назвал точную дату или время; "
+    "'ai', если срок понятен из срочности текста (например 'сегодня', 'завтра', "
+    "'срочно', 'до вечера', 'на этой неделе' при понятном сроке) и ты вычислил due_at; "
+    "null, если due_at равен null. "
+    "Если понятной срочности нет, due_at должен быть null и задача уйдёт в список "
+    "'Чем заняться'. Особенно не ставь срок для просьб вида 'почитать позже', "
+    "'посмотреть позже', 'когда-нибудь' и похожих без даты: для них due_at всегда null. "
+    "Не выдумывай факты и не придумывай срок, которого нет в тексте."
 )
+
+
+def _classification_request(text: str) -> str:
+    from zoneinfo import ZoneInfo
+
+    now_local = utc_now().astimezone(ZoneInfo(DEFAULT_TIMEZONE))
+    return (
+        f"{CLASSIFICATION_PROMPT}\n"
+        f"Текущее время ({DEFAULT_TIMEZONE}): {now_local.isoformat()}\n\n"
+        f"Ввод: {text}"
+    )
 
 
 def _combine_text(*values: object) -> str:
@@ -260,7 +280,7 @@ class CaptureProcessor:
         classification: dict = {}
         if self.router and text:
             try:
-                response = await self.router.text(f"{CLASSIFICATION_PROMPT}\n\nВвод: {text}")
+                response = await self.router.text(_classification_request(text))
                 _record_ai(ai_steps, AIRole.text, response)
                 classification = _classification(response.text)
             except AIConfigurationError as exc:
@@ -284,17 +304,28 @@ class CaptureProcessor:
             **_ai_metadata(ai_steps, ai_errors),
         }
         if kind == "task":
-            due_at = _due_at(classification.get("due_at")) or _due_at(payload.get("due_at"))
+            classified_due_at = _due_at(classification.get("due_at"))
+            payload_due_at = _due_at(payload.get("due_at"))
+            due_at = classified_due_at or payload_due_at
+            classified_source = classification.get("due_source")
+            if due_at and classified_due_at and classified_source in {
+                "explicit",
+                "ai",
+                "manual",
+            }:
+                due_source = classified_source
+            elif due_at and classified_due_at:
+                due_source = "ai"
+            elif due_at:
+                due_source = "explicit"
+            else:
+                due_source = "manual"
             task = await TaskRepository(session).create(
                 capture.user_id,
                 title,
                 description=text or summary,
                 due_at=due_at,
-                due_source="ai"
-                if due_at and classification.get("due_at")
-                else "explicit"
-                if due_at
-                else "manual",
+                due_source=due_source,
             )
             return {"kind": kind, "task_id": task.id, **metadata}
         if kind == "habit":
