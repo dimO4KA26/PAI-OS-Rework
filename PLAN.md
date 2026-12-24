@@ -40,13 +40,13 @@
 
 \## Этап 3 — Задачи, «Чем заняться», привычки и «Сегодня» (`feat/tasks-habits-today`)
 
-\- \[ ] API задач: `active` (`created\_at DESC`), `someday` («Чем заняться», `due\_at IS NULL`), `done`, `overdue` (перенос дедлайна), авто-дедлайн от ИИ (`due\_source`), отмена старых напоминаний при пересоздании.
+\- \[x] API задач: `active` (`created\_at DESC`), `someday` («Чем заняться», `due\_at IS NULL`), `done`, `overdue` (перенос дедлайна), авто-дедлайн от ИИ (`due\_source`), отмена старых напоминаний при пересоздании.
 
-\- \[ ] API привычек: CRUD, check-ins, calendar heatmap, `habit\_notes` на реальном FK `habits.id`.
+\- \[x] API привычек: CRUD, check-ins, calendar heatmap, `habit\_notes` на реальном FK `habits.id`.
 
-\- \[ ] API `GET /api/v1/today/summary` + `POST /refresh` (кэшируемая ИИ-выжимка дня).
+\- \[x] API `GET /api/v1/today/summary` + `POST /refresh` (кэшируемая ИИ-выжимка дня).
 
-\- \[ ] Тесты на фильтрацию в `Europe/Chisinau`, сортировку `created\_at DESC` и heatmap.
+\- \[x] Тесты на фильтрацию в `Europe/Chisinau`, сортировку `created\_at DESC` и heatmap.
 
 
 
