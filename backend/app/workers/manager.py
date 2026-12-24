@@ -7,8 +7,11 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai import AIRouter
+from app.bot.app import TelegramBotApp
+from app.bot.jobs import BotScheduledJobs
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.logging import mask_secrets
+from app.core.time import utc_now
 from app.db.engine import session_scope
 from app.db.repositories import CaptureRepository
 from app.services.captures import CaptureProcessor, VideoCaptureProcessor
@@ -26,6 +29,8 @@ class WorkerManager:
         session_factory: async_sessionmaker[AsyncSession],
         settings: Settings,
         router: AIRouter | None = None,
+        bot_app: TelegramBotApp | None = None,
+        clock=None,
     ) -> None:
         self.stop_event = asyncio.Event()
         self.session_factory = session_factory
@@ -48,6 +53,12 @@ class WorkerManager:
         )
         self.scheduler = Scheduler(session_factory, tick_seconds=settings.scheduler_tick_seconds)
         self.scheduler.register("recover_stale_captures", self.recover_stale_captures)
+        bot_jobs = BotScheduledJobs(
+            bot_app, session_factory, clock=clock or utc_now
+        )
+        self.scheduler.register("weekly_review", bot_jobs.send_weekly_review)
+        self.scheduler.register("due_reminders", bot_jobs.send_due_reminders)
+        self.scheduler.register("pending_states_cleanup", bot_jobs.cleanup_pending_states)
         self.tasks: list[asyncio.Task] = []
 
     async def recover_stale_captures(self) -> None:
