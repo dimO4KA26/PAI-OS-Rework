@@ -32,6 +32,7 @@ class CaptureWorker:
             if capture is None:
                 return None
             capture_id = capture.id
+            attempts = capture.attempts
         try:
             async with session_scope(self.session_factory) as session:
                 capture = await session.get(Capture, capture_id)
@@ -41,16 +42,24 @@ class CaptureWorker:
                     result = await self.processor.process(capture, session)
                 else:
                     result = await self.processor(capture, session)
-                await CaptureRepository(session).mark_done(capture_id, result)
+                if not await CaptureRepository(session).mark_done(
+                    capture_id, result, expected_attempts=attempts
+                ):
+                    raise RuntimeError("Capture attempt was superseded")
             logger.info("Capture processed: %s", capture_id)
         except asyncio.CancelledError:
             async with session_scope(self.session_factory) as session:
-                await CaptureRepository(session).release(capture_id)
+                await CaptureRepository(session).release(capture_id, expected_attempts=attempts)
             raise
         except Exception as exc:
             async with session_scope(self.session_factory) as session:
-                await CaptureRepository(session).mark_failed(capture_id, exc)
-            logger.warning("Capture failed: %s (%s)", capture_id, mask_secrets(str(exc)))
+                marked = await CaptureRepository(session).mark_failed(
+                    capture_id, exc, expected_attempts=attempts
+                )
+            if marked:
+                logger.warning("Capture failed: %s (%s)", capture_id, mask_secrets(str(exc)))
+            else:
+                logger.warning("Capture attempt superseded: %s", capture_id)
         return capture_id
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:

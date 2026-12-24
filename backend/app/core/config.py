@@ -3,11 +3,18 @@
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import get_args
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _numeric_field(annotation: object) -> bool:
+    if annotation in (int, float):
+        return True
+    return any(_numeric_field(argument) for argument in get_args(annotation))
 
 
 class Settings(BaseSettings):
@@ -63,6 +70,7 @@ class Settings(BaseSettings):
     omniroute_base_url: str | None = None
 
     worker_poll_interval_seconds: float = Field(default=2, gt=0)
+    capture_processing_timeout_seconds: int = Field(default=1800, ge=1)
     scheduler_tick_seconds: int = Field(default=60, ge=60, le=60)
     video_concurrency: int = Field(default=1, ge=1, le=1)
     video_frame_scan_enabled: bool = False
@@ -77,11 +85,19 @@ class Settings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def normalize_names(cls, values: object) -> object:
-        if isinstance(values, dict):
-            return {
-                key.lower() if isinstance(key, str) else key: value for key, value in values.items()
-            }
-        return values
+        if not isinstance(values, dict):
+            return values
+        normalized = {}
+        for key, value in values.items():
+            name = key.lower() if isinstance(key, str) else key
+            field = cls.model_fields.get(name) if isinstance(name, str) else None
+            if field and isinstance(value, str) and not value.strip():
+                if _numeric_field(field.annotation):
+                    value = field.default if not field.is_required() else None
+                elif type(None) in get_args(field.annotation):
+                    value = None
+            normalized[name] = value
+        return normalized
 
 
 @lru_cache(maxsize=1)

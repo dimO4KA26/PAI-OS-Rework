@@ -3,17 +3,22 @@
 import asyncio
 import base64
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai import AIConfigurationError, AIResponse, AIRouter, ImageInput
+from app.ai import AIConfigurationError, AIResponse, AIRole, AIRouter, ImageInput
+from app.core.logging import mask_secrets
 from app.core.net import async_validate_external_url
+from app.core.paths import async_validate_capture_path
 from app.core.time import to_utc
 from app.db.models import Capture
 from app.db.repositories import EntryRepository, HabitRepository, TaskRepository
+
+logger = logging.getLogger(__name__)
 
 CLASSIFICATION_PROMPT = (
     "Классифицируй ввод пользователя. Верни только JSON с полями kind, title, summary, due_at. "
@@ -23,12 +28,27 @@ CLASSIFICATION_PROMPT = (
 )
 
 
+def _combine_text(*values: object) -> str:
+    parts: list[str] = []
+    for value in values:
+        if isinstance(value, str):
+            value = value.strip()
+            if value and value not in parts:
+                parts.append(value)
+    return "\n\n".join(parts)
+
+
 def _payload_text(payload: dict) -> str:
-    for key in ("text", "content", "transcript", "description", "summary"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+    return _combine_text(
+        *(
+            payload.get(key)
+            for key in ("caption", "text", "content", "transcript", "description", "summary")
+        )
+    )
+
+
+def _looks_like_path(value: str) -> bool:
+    return value.startswith(("/", "./", "../", "data/"))
 
 
 def _title(text: str, source: str, url: str | None = None) -> str:
@@ -56,23 +76,43 @@ def _decode_bytes(value: object) -> bytes | None:
     return None
 
 
-async def _read_file(path: str) -> bytes:
-    return await asyncio.to_thread(Path(path).read_bytes)
+async def _read_file(path: str | Path) -> bytes:
+    safe_path = await async_validate_capture_path(path)
+    return await asyncio.to_thread(safe_path.read_bytes)
 
 
-async def _audio_bytes(payload: dict) -> tuple[bytes | None, str, str]:
+async def _audio_bytes(payload: dict, *, read: bool = True) -> tuple[bytes | None, str, str]:
     audio = payload.get("audio")
     if isinstance(audio, dict):
-        filename = audio.get("filename") or "audio.ogg"
-        mime_type = audio.get("mime_type") or "audio/ogg"
-        if audio.get("path"):
-            return await _read_file(str(audio["path"])), str(filename), str(mime_type)
-        return _decode_bytes(audio), str(filename), str(mime_type)
+        filename = str(audio.get("filename") or "audio.ogg")
+        mime_type = str(audio.get("mime_type") or "audio/ogg")
+        path = audio.get("path") or audio.get("file_path")
+        if path:
+            if not read:
+                await async_validate_capture_path(str(path))
+                return None, filename, mime_type
+            return await _read_file(str(path)), filename, mime_type
+        return _decode_bytes(audio), filename, mime_type
+    path = payload.get("audio_path") or payload.get("file_path") or payload.get("path")
+    if audio is None and path:
+        if not read:
+            await async_validate_capture_path(str(path))
+            return None, "audio.ogg", "audio/ogg"
+        return await _read_file(str(path)), "audio.ogg", "audio/ogg"
+    if isinstance(audio, str) and _looks_like_path(audio):
+        if not read:
+            await async_validate_capture_path(audio)
+            return None, "audio.ogg", "audio/ogg"
+        return await _read_file(audio), "audio.ogg", "audio/ogg"
     return _decode_bytes(audio), "audio.ogg", "audio/ogg"
 
 
-async def _images(payload: dict) -> list[ImageInput]:
+async def _images(payload: dict, *, read: bool = True) -> list[ImageInput]:
     values = payload.get("images") or payload.get("image") or []
+    if not values:
+        path = payload.get("image_path") or payload.get("file_path") or payload.get("path")
+        if path:
+            values = [{"path": str(path)}]
     if not isinstance(values, list):
         values = [values]
     result: list[ImageInput] = []
@@ -80,8 +120,12 @@ async def _images(payload: dict) -> list[ImageInput]:
         if isinstance(value, ImageInput):
             result.append(value)
         elif isinstance(value, dict):
-            if value.get("path"):
-                data = await _read_file(str(value["path"]))
+            path = value.get("path") or value.get("file_path")
+            if path:
+                if not read:
+                    await async_validate_capture_path(str(path))
+                    continue
+                data = await _read_file(str(path))
                 result.append(ImageInput(data=data, mime_type=value.get("mime_type", "image/jpeg")))
             else:
                 data = _decode_bytes(value)
@@ -100,6 +144,11 @@ async def _images(payload: dict) -> list[ImageInput]:
         elif isinstance(value, str) and value.startswith(("http://", "https://")):
             await async_validate_external_url(value)
             result.append(ImageInput(url=value))
+        elif isinstance(value, str) and _looks_like_path(value):
+            if not read:
+                await async_validate_capture_path(value)
+                continue
+            result.append(ImageInput(data=await _read_file(value)))
         elif isinstance(value, str):
             data = _decode_bytes(value)
             if data:
@@ -127,6 +176,51 @@ def _due_at(value: object) -> datetime | None:
         return None
 
 
+def _record_ai(steps: dict, role: AIRole, response: AIResponse) -> None:
+    provider = getattr(response, "provider", None)
+    model = getattr(response, "model", None)
+    steps[role.value] = {
+        "provider": provider if isinstance(provider, str) else None,
+        "model": model if isinstance(model, str) else None,
+    }
+
+
+def _record_ai_error(
+    steps: dict, errors: dict, role: AIRole, exc: AIConfigurationError, router: AIRouter
+) -> None:
+    message = mask_secrets(str(exc))
+    settings = getattr(router, "settings", None)
+    provider = getattr(settings, f"ai_{role.value}_provider", None)
+    model = getattr(settings, f"ai_{role.value}_model", None)
+    provider = provider if isinstance(provider, str) else None
+    model = model if isinstance(model, str) else None
+    errors[role.value] = {
+        "type": type(exc).__name__,
+        "message": message,
+        "provider": provider,
+        "model": model,
+    }
+    steps[role.value] = {"provider": provider, "model": model, "status": "unavailable"}
+    logger.warning("Capture AI step unavailable: %s (%s)", role.value, message)
+
+
+def _ai_metadata(steps: dict, errors: dict) -> dict:
+    first = next((step for step in steps.values() if step.get("provider")), {})
+    metadata = {
+        "ai_steps": steps,
+        "ai_providers": {role: step["provider"] for role, step in steps.items()},
+        "ai_models": {role: step["model"] for role, step in steps.items()},
+        "ai_provider": first.get("provider"),
+        "ai_model": first.get("model"),
+    }
+    for role, step in steps.items():
+        metadata[f"{role}_provider"] = step["provider"]
+        metadata[f"{role}_model"] = step["model"]
+    if errors:
+        metadata["ai_errors"] = errors
+    return metadata
+
+
 class CaptureProcessor:
     def __init__(self, router: AIRouter | None = None) -> None:
         self.router = router
@@ -139,31 +233,38 @@ class CaptureProcessor:
         url = payload.get("url") if isinstance(payload.get("url"), str) else None
         if capture.source == "link" or url:
             await async_validate_external_url(url)
-        ai_response: AIResponse | None = None
-        if self.router and capture.source == "voice" and not text:
-            audio, filename, mime_type = await _audio_bytes(payload)
-            if audio:
-                ai_response = await self.router.audio(
-                    audio, audio_filename=filename, audio_mime_type=mime_type
-                )
-                text = ai_response.text
+        ai_steps: dict = {}
+        ai_errors: dict = {}
+        if capture.source == "voice":
+            audio, filename, mime_type = await _audio_bytes(payload, read=self.router is not None)
+            if self.router and audio:
+                try:
+                    response = await self.router.audio(
+                        audio, audio_filename=filename, audio_mime_type=mime_type
+                    )
+                    _record_ai(ai_steps, AIRole.audio, response)
+                    text = _combine_text(text, response.text)
+                except AIConfigurationError as exc:
+                    _record_ai_error(ai_steps, ai_errors, AIRole.audio, exc, self.router)
         if capture.source == "photo":
-            images = await _images(payload)
+            images = await _images(payload, read=self.router is not None)
             if self.router and images:
-                ai_response = await self.router.vision(
-                    "Опиши фото по фактам, без выдуманных деталей.", images
-                )
-                text = ai_response.text
+                try:
+                    response = await self.router.vision(
+                        "Опиши фото по фактам, без выдуманных деталей.", images
+                    )
+                    _record_ai(ai_steps, AIRole.vision, response)
+                    text = _combine_text(text, response.text)
+                except AIConfigurationError as exc:
+                    _record_ai_error(ai_steps, ai_errors, AIRole.vision, exc, self.router)
         classification: dict = {}
         if self.router and text:
             try:
-                classification_response = await self.router.text(
-                    f"{CLASSIFICATION_PROMPT}\n\nВвод: {text}"
-                )
-                classification = _classification(classification_response.text)
-                ai_response = ai_response or classification_response
-            except AIConfigurationError:
-                classification = {}
+                response = await self.router.text(f"{CLASSIFICATION_PROMPT}\n\nВвод: {text}")
+                _record_ai(ai_steps, AIRole.text, response)
+                classification = _classification(response.text)
+            except AIConfigurationError as exc:
+                _record_ai_error(ai_steps, ai_errors, AIRole.text, exc, self.router)
         kind = (
             classification.get("kind") if isinstance(classification.get("kind"), str) else "entry"
         )
@@ -180,8 +281,7 @@ class CaptureProcessor:
         metadata = {
             "capture_id": capture.id,
             "source": capture.source,
-            "ai_provider": ai_response.provider if ai_response else None,
-            "ai_model": ai_response.model if ai_response else None,
+            **_ai_metadata(ai_steps, ai_errors),
         }
         if kind == "task":
             due_at = _due_at(classification.get("due_at")) or _due_at(payload.get("due_at"))
@@ -224,11 +324,12 @@ class VideoCaptureProcessor:
         payload = capture.payload or {}
         url = payload.get("url") if isinstance(payload.get("url"), str) else None
         file_path = payload.get("file_path") if isinstance(payload.get("file_path"), str) else None
+        safe_path = await async_validate_capture_path(file_path) if file_path else None
         file_size: int | None = None
         if url:
             await async_validate_external_url(url)
-        elif file_path:
-            stat = await asyncio.to_thread(Path(file_path).stat)
+        elif safe_path:
+            stat = await asyncio.to_thread(safe_path.stat)
             file_size = stat.st_size
             if not file_size:
                 raise ValueError("Video file is empty")

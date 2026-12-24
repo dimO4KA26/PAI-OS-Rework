@@ -36,6 +36,7 @@ def create_app(
         application.state.ai_router = router
         application.state.worker_manager = manager
         try:
+            await manager.recover_stale_captures()
             manager.start()
             yield
         finally:

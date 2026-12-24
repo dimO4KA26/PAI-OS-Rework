@@ -8,6 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai import AIRouter
 from app.core.config import PROJECT_ROOT, Settings
+from app.core.logging import mask_secrets
+from app.db.engine import session_scope
+from app.db.repositories import CaptureRepository
 from app.services.captures import CaptureProcessor, VideoCaptureProcessor
 from app.workers.capture_worker import CaptureWorker
 from app.workers.scheduler import Scheduler
@@ -24,6 +27,8 @@ class WorkerManager:
         router: AIRouter | None = None,
     ) -> None:
         self.stop_event = asyncio.Event()
+        self.session_factory = session_factory
+        self.capture_processing_timeout_seconds = settings.capture_processing_timeout_seconds
         temp_dir = Path(settings.video_temp_dir)
         if not temp_dir.is_absolute():
             temp_dir = PROJECT_ROOT / temp_dir
@@ -40,7 +45,24 @@ class WorkerManager:
             temp_dir=temp_dir,
         )
         self.scheduler = Scheduler(session_factory, tick_seconds=settings.scheduler_tick_seconds)
+        self.scheduler.register("recover_stale_captures", self.recover_stale_captures)
         self.tasks: list[asyncio.Task] = []
+
+    async def recover_stale_captures(self) -> None:
+        try:
+            async with session_scope(self.session_factory) as session:
+                count = await CaptureRepository(session).reset_stale_processing(
+                    self.capture_processing_timeout_seconds
+                )
+        except Exception as exc:
+            logger.warning("Could not reset stale captures: %s", mask_secrets(str(exc)))
+            return
+        if count:
+            logger.warning(
+                "Reset %s stale captures (timeout=%ss)",
+                count,
+                self.capture_processing_timeout_seconds,
+            )
 
     def start(self) -> None:
         if self.tasks:

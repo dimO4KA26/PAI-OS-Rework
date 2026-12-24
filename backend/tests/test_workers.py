@@ -7,12 +7,14 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import Settings
+from app.core.paths import CapturePathError
 from app.core.time import UTC, utc_now
 from app.db import Capture, Entry, Setting, session_scope
 from app.db.repositories import CaptureRepository, EntryRepository, UserRepository
 from app.main import create_app
-from app.workers import CaptureWorker, Scheduler, VideoWorker
+from app.workers import CaptureWorker, Scheduler, VideoWorker, WorkerManager
 from app.workers.scheduler import SCHEDULER_MARKER_KEY
+from app.workers.video_worker import inspect_video_file
 
 
 async def create_captures(database, sources):
@@ -108,10 +110,9 @@ async def test_cancelled_capture_is_released_for_next_worker(database):
 
 @pytest.mark.asyncio
 async def test_video_worker_uses_one_slot_threads_and_cleans_temp_files(
-    database, tmp_path, monkeypatch
+    database, tmp_path, monkeypatch, capture_paths
 ):
-    root = tmp_path / "video"
-    root.mkdir()
+    root = capture_paths[0]
     first = root / "first.mp4"
     second = root / "second.mp4"
     outside = tmp_path / "keep.mp4"
@@ -185,8 +186,8 @@ async def test_link_video_and_photo_reject_missing_url(database):
 
 
 @pytest.mark.asyncio
-async def test_video_default_processor_saves_metadata(database, tmp_path):
-    path = tmp_path / "video.mp4"
+async def test_video_default_processor_saves_metadata(database, capture_paths):
+    path = capture_paths[1] / "video.mp4"
     path.write_bytes(b"video")
     ids = await create_captures(database, [("video", {"file_path": str(path), "title": "Clip"})])
     assert await VideoWorker(database).run_once() == ids[0]
@@ -195,6 +196,97 @@ async def test_video_default_processor_saves_metadata(database, tmp_path):
     async with session_scope(database) as session:
         entry = await session.scalar(select(Entry).where(Entry.capture_id == ids[0]))
         assert entry.title == "Clip" and entry.kind == "video"
+
+
+@pytest.mark.asyncio
+async def test_video_worker_rejects_outside_path_before_stat(database, tmp_path, capture_paths):
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"private")
+    ids = await create_captures(database, [("video", {"file_path": str(outside)})])
+    called = []
+
+    async def processor(capture, session):
+        called.append(capture.id)
+
+    worker = VideoWorker(database, processor, temp_dir=capture_paths[0])
+    assert await worker.run_once() == ids[0]
+    capture = await get_capture(database, ids[0])
+    assert capture.status == "failed" and "outside allowed" in capture.error
+    assert called == [] and outside.read_bytes() == b"private"
+    with pytest.raises(CapturePathError):
+        await inspect_video_file(str(outside))
+
+
+@pytest.mark.asyncio
+async def test_video_worker_rejects_symlink_escape(database, tmp_path, capture_paths):
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"private")
+    link = capture_paths[0] / "link.mp4"
+    link.symlink_to(outside)
+    ids = await create_captures(database, [("video", {"file_path": str(link)})])
+    assert await VideoWorker(database).run_once() == ids[0]
+    capture = await get_capture(database, ids[0])
+    assert capture.status == "failed" and "outside allowed" in capture.error
+    assert outside.read_bytes() == b"private"
+
+
+@pytest.mark.asyncio
+async def test_stale_processing_captures_are_requeued_by_timeout(database, fixed_now):
+    ids = await create_captures(
+        database, [("text", {}), ("video", {}), ("photo", {}), ("voice", {}), ("text", {})]
+    )
+    async with session_scope(database) as session:
+        stale, fresh, pending, done, missing = [await session.get(Capture, value) for value in ids]
+        stale.status = "processing"
+        stale.started_at = fixed_now - timedelta(seconds=61)
+        stale.attempts = 2
+        fresh.status = "processing"
+        fresh.started_at = fixed_now - timedelta(seconds=59)
+        done.status = "done"
+        done.started_at = fixed_now - timedelta(days=1)
+        missing.status = "processing"
+        missing.started_at = None
+        missing.attempts = 1
+        pending.status = "pending"
+    async with session_scope(database) as session:
+        assert await CaptureRepository(session).reset_stale_processing(60, now=fixed_now) == 2
+    stale = await get_capture(database, ids[0])
+    assert stale.status == "pending" and stale.started_at is None and stale.attempts == 2
+    assert (await get_capture(database, ids[1])).status == "processing"
+    assert (await get_capture(database, ids[2])).status == "pending"
+    assert (await get_capture(database, ids[3])).status == "done"
+    assert (await get_capture(database, ids[4])).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_stale_recovery_protects_new_claim_attempt(database, fixed_now):
+    ids = await create_captures(database, [("text", {})])
+    assert await claim(database, False) == ids[0]
+    async with session_scope(database) as session:
+        capture = await session.get(Capture, ids[0])
+        capture.started_at = fixed_now - timedelta(seconds=120)
+    async with session_scope(database) as session:
+        assert await CaptureRepository(session).reset_stale_processing(60, now=fixed_now) == 1
+    assert await claim(database, False) == ids[0]
+    async with session_scope(database) as session:
+        assert not await CaptureRepository(session).mark_done(ids[0], {}, expected_attempts=1)
+        assert await CaptureRepository(session).mark_done(ids[0], {}, expected_attempts=2)
+    assert (await get_capture(database, ids[0])).status == "done"
+
+
+@pytest.mark.asyncio
+async def test_manager_recovery_runs_at_startup(database, monkeypatch):
+    ids = await create_captures(database, [("text", {})])
+    async with session_scope(database) as session:
+        capture = await session.get(Capture, ids[0])
+        capture.status = "processing"
+        capture.started_at = utc_now() - timedelta(seconds=120)
+    monkeypatch.setattr(WorkerManager, "start", lambda self: None)
+    app = create_app(Settings(capture_processing_timeout_seconds=60), database)
+    async with app.router.lifespan_context(app):
+        capture = await get_capture(database, ids[0])
+        assert capture.status == "pending" and capture.started_at is None
+        assert "recover_stale_captures" in app.state.worker_manager.scheduler.jobs
 
 
 @pytest.mark.asyncio

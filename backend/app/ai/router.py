@@ -139,8 +139,6 @@ class AIRouter:
         )
         if not model and name == "openrouter" and role != AIRole.audio:
             model = "openrouter/free"
-        if not model and name in {"omniroute", "openai-compatible"}:
-            model = getattr(self.settings, f"ai_{role.value}_model", None)
         if not model:
             return None
         try:

@@ -9,6 +9,7 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import mask_secrets
+from app.core.paths import CapturePathError, async_validate_capture_path, validate_capture_path
 from app.db.engine import session_scope
 from app.db.models import Capture
 from app.db.repositories import CaptureRepository
@@ -18,12 +19,14 @@ logger = logging.getLogger(__name__)
 
 
 async def inspect_video_file(path: str) -> stat_result:
-    return await asyncio.to_thread(Path(path).stat)
+    safe_path = await async_validate_capture_path(path)
+    return await asyncio.to_thread(safe_path.stat)
 
 
 def _remove_temporary_file(path: str, root: Path) -> None:
-    candidate = Path(path).resolve()
-    if not candidate.is_relative_to(root.resolve()) or candidate == root.resolve():
+    candidate = validate_capture_path(path)
+    resolved_root = root.resolve()
+    if not candidate.is_relative_to(resolved_root) or candidate == resolved_root:
         return
     candidate.unlink(missing_ok=True)
 
@@ -56,7 +59,7 @@ class VideoWorker:
         for path in dict.fromkeys(paths):
             try:
                 await asyncio.to_thread(_remove_temporary_file, path, self.temp_dir)
-            except OSError as exc:
+            except (OSError, CapturePathError) as exc:
                 logger.warning("Could not clean video temporary file: %s", mask_secrets(str(exc)))
 
     async def run_once(self) -> int | None:
@@ -66,28 +69,42 @@ class VideoWorker:
                 if capture is None:
                     return None
                 capture_id = capture.id
+                attempts = capture.attempts
             payload = capture.payload or {}
             try:
                 async with session_scope(self.session_factory) as session:
                     capture = await session.get(Capture, capture_id)
                     if capture is None:
                         return capture_id
-                    if payload.get("file_path") and not payload.get("url"):
-                        await inspect_video_file(str(payload["file_path"]))
+                    if payload.get("file_path"):
+                        if payload.get("url"):
+                            await async_validate_capture_path(str(payload["file_path"]))
+                        else:
+                            await inspect_video_file(str(payload["file_path"]))
                     if hasattr(self.processor, "process"):
                         result = await self.processor.process(capture, session)
                     else:
                         result = await self.processor(capture, session)
-                    await CaptureRepository(session).mark_done(capture_id, result)
+                    if not await CaptureRepository(session).mark_done(
+                        capture_id, result, expected_attempts=attempts
+                    ):
+                        raise RuntimeError("Capture attempt was superseded")
                 logger.info("Video capture processed: %s", capture_id)
             except asyncio.CancelledError:
                 async with session_scope(self.session_factory) as session:
-                    await CaptureRepository(session).release(capture_id)
+                    await CaptureRepository(session).release(capture_id, expected_attempts=attempts)
                 raise
             except Exception as exc:
                 async with session_scope(self.session_factory) as session:
-                    await CaptureRepository(session).mark_failed(capture_id, exc)
-                logger.warning("Video capture failed: %s (%s)", capture_id, mask_secrets(str(exc)))
+                    marked = await CaptureRepository(session).mark_failed(
+                        capture_id, exc, expected_attempts=attempts
+                    )
+                if marked:
+                    logger.warning(
+                        "Video capture failed: %s (%s)", capture_id, mask_secrets(str(exc))
+                    )
+                else:
+                    logger.warning("Video capture attempt superseded: %s", capture_id)
             finally:
                 await self._cleanup(payload)
             return capture_id

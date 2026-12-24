@@ -196,11 +196,39 @@ async def test_omniroute_url_is_detected_when_openrouter_key_is_absent():
         gemini_api_key="test-gemini-key",
         openrouter_api_key=None,
         omniroute_base_url="https://omni.example/v1",
+        ai_fallback_model="gateway-model",
     )
     async with AIRouter(config, transport=httpx.MockTransport(handler)) as router:
         response = await router.text("hello")
-    assert response.provider == "omniroute" and response.model == "gemini-flash-latest"
+    assert response.provider == "omniroute" and response.model == "gateway-model"
     assert calls[1].url.host == "omni.example"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["text", "audio", "vision", "search"])
+async def test_omniroute_never_reuses_primary_models_without_fallback_model(role):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429)
+
+    config = Settings(
+        gemini_api_key="test-gemini-key",
+        groq_api_key="test-groq-key",
+        openrouter_api_key=None,
+        ai_fallback_provider="omniroute",
+        omniroute_base_url="https://omni.example/v1",
+        ai_retry_max_attempts=1,
+    )
+    async with AIRouter(config, transport=httpx.MockTransport(handler)) as router:
+        kwargs = {"audio": b"voice"} if role == "audio" else {}
+        if role == "vision":
+            kwargs["images"] = [ImageInput(data=b"photo")]
+        with pytest.raises(AIProviderError) as error:
+            await router.route(role, "hello", **kwargs)
+    assert error.value.status_code == 429
+    assert len(calls) == 1 and calls[0].url.host != "omni.example"
 
 
 @pytest.mark.asyncio
