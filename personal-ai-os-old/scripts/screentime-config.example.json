@@ -1,0 +1,42 @@
+{
+  "BackendUrl": "http://127.0.0.1:8000/api/screentime/ingest",
+  "IngestToken": "ZАМЕНИТЕ_НА_СЕКРЕТ_ИЗ_.env",
+
+  "CheckIntervalSeconds": 30,
+  "SendIntervalMinutes": 15,
+
+  "DataDir": "data/screentime",
+  "StateFile": "state.json",
+  "DefaultCategory": "other",
+
+  "Categories": {
+    "chrome": "work",
+    "msedge": "work",
+    "firefox": "work",
+    "opera": "work",
+    "brave": "work",
+    "discord": "social",
+    "telegram": "social",
+    "whatsapp": "social",
+    "messenger": "social",
+    "skype": "social",
+    "steam": "games",
+    "epicgameslauncher": "games",
+    "minecraft": "games",
+    "riotclient": "games",
+    "battle": "games",
+    "ea": "games",
+    "spotify": "entertainment",
+    "vlc": "entertainment",
+    "netflix": "entertainment",
+    "notion": "productivity",
+    "obsidian": "productivity",
+    "word": "work",
+    "excel": "work",
+    "powerpoint": "work",
+    "outlook": "work",
+    "code": "work",
+    "devenv": "work",
+    "pycharm": "work"
+  }
+}
