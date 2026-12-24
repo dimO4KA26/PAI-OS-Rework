@@ -1,0 +1,47 @@
+"""FastAPI application entry point."""
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.api import devices, health
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
+from app.core.version import get_build_info
+from app.db.engine import create_engine, create_session_factory, ensure_database_directory
+
+
+def create_app(
+    settings: Settings | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        engine = None
+        if session_factory is None:
+            await ensure_database_directory(settings.database_url)
+            engine = create_engine(settings.database_url)
+            application.state.session_factory = create_session_factory(engine)
+        else:
+            application.state.session_factory = session_factory
+        application.state.build_info = await get_build_info()
+        try:
+            yield
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    application = FastAPI(title="Personal AI OS", lifespan=lifespan)
+    application.state.settings = settings
+    if session_factory is not None:
+        application.state.session_factory = session_factory
+    application.include_router(health.router)
+    application.include_router(devices.router)
+    return application
+
+
+app = create_app()
