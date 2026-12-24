@@ -1,6 +1,6 @@
 """Windows agent: idle-aware aggregation, offline queue and payload format."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -15,6 +15,11 @@ from agent_logic import (
     roll_day,
     save_state,
     screen_seconds,
+)
+from screen_time_agent import (
+    clamp_elapsed,
+    elapsed_since,
+    unsigned_idle_seconds,
 )
 
 from app.core.config import Settings
@@ -200,3 +205,65 @@ async def test_agent_payload_accepted_by_api(database, sign_init_data):
         assert body["discrepancy_seconds"] == 50
         assert body["platform"] == "windows"
         assert body["local_date"] == "2026-12-23"
+
+
+def test_clamp_elapsed_caps_sleep_and_pause():
+    # A healthy gap passes through untouched.
+    assert clamp_elapsed(30, 30) == 30
+    assert clamp_elapsed(45, 30) == 45
+    assert clamp_elapsed(59, 30) == 59
+    # Laptop sleep (8 hours) is capped at two sample intervals.
+    assert clamp_elapsed(8 * 3600, 30) == 60
+    assert clamp_elapsed(61, 30) == 60
+    # Never negative.
+    assert clamp_elapsed(0, 30) == 0
+    assert clamp_elapsed(-5, 30) == 0
+
+
+def test_unsigned_idle_seconds_handles_32bit_wrap():
+    # Normal case: plain difference in seconds.
+    assert unsigned_idle_seconds(10_000, 4_000) == 6
+    assert unsigned_idle_seconds(5_000, 5_000) == 0
+    # Tick counter wrapped past 2^32 (~49.7 days of uptime): still correct.
+    assert unsigned_idle_seconds(0x000003E8, 0xFFFFFC18) == 2
+    assert unsigned_idle_seconds(0x00000005, 0xFFFFFFF0) == 0
+    # A signed reading of GetTickCount (negative Python int) is also fine.
+    assert unsigned_idle_seconds(-1, 0xFFFFFFF0) == 0
+
+
+def test_elapsed_since_uses_previous_stamp():
+    moment = datetime(2026, 12, 23, 8, 0, 0, tzinfo=UTC)
+    # Missing or malformed stamp falls back to the sample interval.
+    assert elapsed_since(None, moment, fallback=30) == 30
+    assert elapsed_since("not-a-date", moment, fallback=30) == 30
+    assert (
+        elapsed_since((moment - timedelta(seconds=45)).isoformat(), moment, fallback=30)
+        == 45
+    )
+    # A stamp from the future never produces a negative elapsed.
+    assert (
+        elapsed_since((moment + timedelta(seconds=10)).isoformat(), moment, fallback=30)
+        == 0
+    )
+
+
+def test_sample_tick_clamps_sleep_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "collect_windows_sample", lambda: ("TestApp", 5))
+    config = {
+        "STATE_FILE": str(tmp_path / "state.json"),
+        "QUEUE_FILE": str(tmp_path / "queue.json"),
+        "SAMPLE_INTERVAL_SECONDS": "30",
+        "_DRY_RUN": "1",
+    }
+    first = datetime(2026, 12, 23, 8, 0, 0, tzinfo=TZ_PLUS_2)
+
+    # First sample of the day: no previous stamp -> one sample interval,
+    # minus the 5 second idle gap.
+    first_payload = agent.sample_tick(config, now=first)
+    assert first_payload["total_screen_time_seconds"] == 30 - 5
+
+    # The laptop sleeps 8 hours: only two sample intervals are credited.
+    second = first + timedelta(hours=8)
+    second_payload = agent.sample_tick(config, now=second)
+    assert second_payload["total_screen_time_seconds"] == (30 - 5) + (60 - 5)
+    assert second_payload["apps"] == [{"name": "TestApp", "duration_seconds": 80}]
