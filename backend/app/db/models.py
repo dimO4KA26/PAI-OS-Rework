@@ -236,6 +236,9 @@ class WorkoutSession(TimestampMixin, Base):
     sleep_quality: Mapped[int | None] = mapped_column(Integer)
     notes: Mapped[str | None] = mapped_column(Text)
     sets: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    ai_review: Mapped[str | None] = mapped_column(Text)
+    ai_model: Mapped[str | None] = mapped_column(String(128))
+    ai_reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class ScreenTimeReport(TimestampMixin, Base):
