@@ -52,13 +52,13 @@
 
 \## Этап 4 — Screen Time и Windows 11 агент (`feat/screentime`)
 
-\- \[ ] API `/api/v1/screen-time/reports` (приём чистого iPhone JSON + Windows, сохранение `reported\_total\_seconds`, `computed\_apps\_total\_seconds`, `discrepancy\_seconds`; правильный порядок роутов до `/{report\_id}`; `<= end\_date`).
+\- \[x] API `/api/v1/screen-time/reports` (приём чистого iPhone JSON + Windows, сохранение `reported\_total\_seconds`, `computed\_apps\_total\_seconds`, `discrepancy\_seconds`; правильный порядок роутов до `/{report\_id}`; `<= end\_date`).
 
-\- \[ ] Единый `agents/windows/` скрипт с отправкой того же формата и Bearer device token + офлайн-очередь.
+\- \[x] Единый `agents/windows/` скрипт с отправкой того же формата и Bearer device token + офлайн-очередь.
 
-\- \[ ] `docs/IPHONE\_SHORTCUT.md` с точной настройкой отправки чистого JSON-словаря.
+\- \[x] `docs/IPHONE\_SHORTCUT.md` с точной настройкой отправки чистого JSON-словаря.
 
-\- \[ ] Тесты на реальном примере JSON (`4091` vs сумма `apps`), `/combined` и `/summary/today`.
+\- \[x] Тесты на реальном примере JSON (`4091` vs сумма `apps`), `/combined` и `/summary/today`.
 
 
 

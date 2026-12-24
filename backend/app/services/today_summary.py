@@ -21,6 +21,7 @@ from app.core.logging import mask_secrets
 from app.core.time import DEFAULT_TIMEZONE, local_today, start_of_local_day, to_utc, utc_now
 from app.db.models import DailySummary, HabitCheckin, ScreenTimeReport
 from app.db.repositories import HabitRepository, TaskRepository
+from app.services.screen_time import latest_reports_by_device
 
 logger = logging.getLogger(__name__)
 
@@ -41,34 +42,6 @@ def _iso(value: object) -> str | None:
     if isinstance(value, datetime):
         return to_utc(value).isoformat()
     return None
-
-
-def _report_device_key(report: ScreenTimeReport) -> tuple[str, object]:
-    """Group key for one physical device/source of a screen-time report."""
-    if report.device_id is not None:
-        return ("device", report.device_id)
-    platform = (report.platform or "").strip().lower()
-    if platform:
-        return ("platform", platform)
-    return ("unknown", None)
-
-
-def _latest_reports_by_device(reports: list[ScreenTimeReport]) -> list[ScreenTimeReport]:
-    """Keep only the freshest report per device (collected_at DESC, id DESC).
-
-    Devices send cumulative snapshots during the day, so summing every
-    report would count the same screen time several times. When the same
-    device also has ``device_id`` set, that id wins over ``platform``.
-    """
-    ordered = sorted(
-        reports,
-        key=lambda report: (to_utc(report.collected_at), report.id),
-        reverse=True,
-    )
-    latest: dict[tuple[str, object], ScreenTimeReport] = {}
-    for report in ordered:
-        latest.setdefault(_report_device_key(report), report)
-    return sorted(latest.values(), key=lambda report: report.id)
 
 
 class TodaySummaryService:
@@ -115,7 +88,7 @@ class TodaySummaryService:
             ).all()
         )
         # Only the latest snapshot per device counts towards today's total.
-        reports = _latest_reports_by_device(all_reports)
+        reports = latest_reports_by_device(all_reports)
         screen_total = sum(int(report.reported_total_seconds) for report in reports)
 
         habit_repository = HabitRepository(self.session)

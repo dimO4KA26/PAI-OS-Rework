@@ -226,6 +226,7 @@ __marimo__/
 .env
 .env.*
 !/.env.example
+!agents/windows/.env.example
 .secrets/
 secrets/
 credentials.json
