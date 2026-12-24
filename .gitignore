@@ -221,3 +221,36 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Personal AI OS: local secrets, runtime data and frontend dependencies
+.env
+.env.*
+!/.env.example
+.secrets/
+secrets/
+credentials.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.token
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+logs/
+*.log.*
+node_modules/
+coverage/
+.vite/
