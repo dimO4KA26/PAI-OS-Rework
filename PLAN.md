@@ -20,11 +20,11 @@
 
 \## Этап 1 — Ядро Backend и чистая БД (`feat/backend-core`)
 
-\- \[ ] Настроить FastAPI + SQLAlchemy 2 async + SQLite (WAL) + UTC-aware `DateTime` + `session\_scope()` + Alembic `0001\_initial` (все таблицы: `users`, `devices`, `entries` + FTS, `tasks` с `due\_source`, `reminders`, `habits`, `habit\_checkins`, `habit\_notes`, `exercises`, `workout\_sessions`, `screen\_time\_reports`, `captures`, `daily\_summaries`, `weekly\_reviews`, `product\_offers`, `action\_log`, `preferences`, `settings`, `pending\_states`).
+\- \[x] Настроить FastAPI + SQLAlchemy 2 async + SQLite (WAL) + UTC-aware `DateTime` + `session\_scope()` + Alembic `0001\_initial` (все таблицы: `users`, `devices`, `entries` + FTS, `tasks` с `due\_source`, `reminders`, `habits`, `habit\_checkins`, `habit\_notes`, `exercises`, `workout\_sessions`, `screen\_time\_reports`, `captures`, `daily\_summaries`, `weekly\_reviews`, `product\_offers`, `action\_log`, `preferences`, `settings`, `pending\_states`).
 
-\- \[ ] Единый `deps.py` (`require\_owner\_tg`, `require\_device`, `require\_owner\_or\_device`), `GET /api/health` (отдаёт `APP\_VERSION` и SHA), маскировка секретов в логах, SSRF-утилита `core/net.py`.
+\- \[x] Единый `deps.py` (`require\_owner\_tg`, `require\_device`, `require\_owner\_or\_device`), `GET /api/health` (отдаёт `APP\_VERSION` и SHA), маскировка секретов в логах, SSRF-утилита `core/net.py`.
 
-\- \[ ] Тесты: auth fail-closed, `devices` (регистрация 2+ устройств), `health`, базовые репозитории и исправленный FTS.
+\- \[x] Тесты: auth fail-closed, `devices` (регистрация 2+ устройств), `health`, базовые репозитории и исправленный FTS.
 
 
 
