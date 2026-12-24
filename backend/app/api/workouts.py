@@ -370,7 +370,7 @@ async def create_session(
 
 
 @sessions_router.get("/{session_id}", response_model=SessionOut)
-async def get_session(
+async def get_workout_session(
     session_id: int,
     principal: Principal = Depends(require_owner_tg),
     session: AsyncSession = Depends(get_session),
