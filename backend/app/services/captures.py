@@ -15,8 +15,10 @@ from app.core.logging import mask_secrets
 from app.core.net import async_validate_external_url
 from app.core.paths import async_validate_capture_path
 from app.core.time import DEFAULT_TIMEZONE, to_utc, utc_now
-from app.db.models import Capture
+from app.db.models import Capture, Entry
 from app.db.repositories import EntryRepository, HabitRepository, TaskRepository
+from app.services.entries import EntryService
+from app.services.video import VideoEnrichment, VideoPipeline
 
 logger = logging.getLogger(__name__)
 
@@ -242,8 +244,9 @@ def _ai_metadata(steps: dict, errors: dict) -> dict:
 
 
 class CaptureProcessor:
-    def __init__(self, router: AIRouter | None = None) -> None:
+    def __init__(self, router: AIRouter | None = None, *, tmdb: object | None = None) -> None:
         self.router = router
+        self.tmdb = tmdb
 
     async def process(self, capture: Capture, session: AsyncSession) -> dict:
         if capture.source == "video":
@@ -342,12 +345,59 @@ class CaptureProcessor:
             capture_id=capture.id,
             metadata_json=metadata,
         )
+        if kind == "movie" and self.tmdb is not None:
+            try:
+                tmdb_status, _ = await EntryService(session).enrich_movie(entry, self.tmdb)
+            except Exception as exc:  # TMDB is optional: never lose the card
+                logger.warning("Movie auto-enrichment skipped: %s", mask_secrets(str(exc)))
+            else:
+                metadata["tmdb_status"] = tmdb_status
         return {"kind": kind, "entry_id": entry.id, **metadata}
 
 
 class VideoCaptureProcessor:
-    def __init__(self, router: AIRouter | None = None) -> None:
+    """Video/TikTok card builder: cloud AI only, temp files always cleaned."""
+
+    def __init__(
+        self,
+        router: AIRouter | None = None,
+        *,
+        settings: object | None = None,
+        temp_dir: str | Path | None = None,
+        downloader: object | None = None,
+        http_client: object | None = None,
+    ) -> None:
         self.router = router
+        self.settings = settings
+        self.temp_dir = temp_dir
+        self.downloader = downloader
+        self.http_client = http_client
+
+    def pipeline(self) -> VideoPipeline:
+        return VideoPipeline(
+            self.router,
+            downloader=self.downloader,
+            temp_dir=self.temp_dir,
+            http_client=self.http_client,
+            frame_scan_enabled=bool(getattr(self.settings, "video_frame_scan_enabled", False)),
+        )
+
+    async def _save_entry(
+        self, capture: Capture, session: AsyncSession, payload: dict, values: dict
+    ) -> Entry:
+        repository = EntryRepository(session)
+        existing_id: int | None = None
+        result = payload.get("result")
+        if isinstance(result, dict) and isinstance(result.get("entry_id"), int):
+            existing_id = result["entry_id"]
+        if existing_id is not None:
+            entry = await repository.get(existing_id, capture.user_id)
+            if entry is not None:
+                for name, value in values.items():
+                    setattr(entry, name, value)
+                await session.flush()
+                return entry
+        return await repository.create(capture.user_id, capture_id=capture.id, **values)
 
     async def process(self, capture: Capture, session: AsyncSession) -> dict:
         if capture.source != "video":
@@ -367,40 +417,48 @@ class VideoCaptureProcessor:
         else:
             await async_validate_external_url(None)
         text = _payload_text(payload)
-        title = (
-            payload.get("title")
-            if isinstance(payload.get("title"), str)
-            else _title(text, "video", url)
-        )
-        summary = payload.get("summary") if isinstance(payload.get("summary"), str) else ""
-        ai_response: AIResponse | None = None
-        if self.router and text and not summary:
-            try:
-                ai_response = await self.router.text(
-                    f"Кратко опиши видео по этому вводу без выдуманных фактов: {text}"
-                )
-                summary = ai_response.text
-            except AIConfigurationError:
-                pass
+        title_hint = payload.get("title") if isinstance(payload.get("title"), str) else ""
+        if url:
+            enrichment = await self.pipeline().run(url, title_hint=title_hint, text_hint=text)
+        else:
+            enrichment = VideoEnrichment(
+                title=title_hint or _title(text, "video"),
+                description=text,
+                summary=text,
+                status="local_file",
+                metadata={"enrichment_status": "local_file", "file_size": file_size},
+            )
         metadata = {
             "capture_id": capture.id,
             "source": "video",
             "file_size": file_size,
-            "ai_provider": ai_response.provider if ai_response else None,
-            "ai_model": ai_response.model if ai_response else None,
+            **enrichment.metadata,
         }
-        entry = await EntryRepository(session).create(
-            capture.user_id,
-            title=title,
-            content=text,
-            summary=summary,
-            source="video",
-            kind="video",
-            url=url,
-            capture_id=capture.id,
-            metadata_json=metadata,
+        title = (enrichment.title or title_hint or _title(text, "video"))[:512]
+        content = _combine_text(text, enrichment.transcript, "\n".join(enrichment.slide_texts))
+        entry = await self._save_entry(
+            capture,
+            session,
+            payload,
+            {
+                "title": title,
+                "content": content,
+                "summary": enrichment.summary,
+                "url": url,
+                "source": "video",
+                "kind": "video",
+                "metadata_json": metadata,
+            },
         )
-        return {"kind": "video", "entry_id": entry.id, **metadata}
+        return {
+            "kind": "video",
+            "entry_id": entry.id,
+            "source": "video",
+            "file_size": file_size,
+            "enrichment_status": enrichment.status,
+            "comments_status": enrichment.comments_status,
+            "errors": sorted(enrichment.errors),
+        }
 
 
 async def process_capture(

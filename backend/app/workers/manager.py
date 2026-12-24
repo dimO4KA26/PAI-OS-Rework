@@ -12,6 +12,7 @@ from app.core.logging import mask_secrets
 from app.db.engine import session_scope
 from app.db.repositories import CaptureRepository
 from app.services.captures import CaptureProcessor, VideoCaptureProcessor
+from app.services.tmdb import TMDBClient
 from app.workers.capture_worker import CaptureWorker
 from app.workers.scheduler import Scheduler
 from app.workers.video_worker import VideoWorker
@@ -32,14 +33,15 @@ class WorkerManager:
         temp_dir = Path(settings.video_temp_dir)
         if not temp_dir.is_absolute():
             temp_dir = PROJECT_ROOT / temp_dir
+        self.tmdb = TMDBClient(settings.tmdb_api_key) if settings.tmdb_api_key else None
         self.capture_worker = CaptureWorker(
             session_factory,
-            CaptureProcessor(router),
+            CaptureProcessor(router, tmdb=self.tmdb),
             settings.worker_poll_interval_seconds,
         )
         self.video_worker = VideoWorker(
             session_factory,
-            VideoCaptureProcessor(router),
+            VideoCaptureProcessor(router, settings=settings, temp_dir=temp_dir),
             concurrency=settings.video_concurrency,
             poll_interval=settings.worker_poll_interval_seconds,
             temp_dir=temp_dir,
@@ -83,4 +85,7 @@ class WorkerManager:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks.clear()
+        if self.tmdb is not None:
+            await self.tmdb.aclose()
+            self.tmdb = None
         logger.info("Workers stopped")

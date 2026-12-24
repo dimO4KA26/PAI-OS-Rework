@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai import AIRouter
-from app.api import devices, habits, health, screen_time, tasks, today
+from app.api import captures, devices, entries, habits, health, screen_time, tasks, today
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.version import get_build_info
@@ -55,6 +55,8 @@ def create_app(
     application.include_router(habits.router)
     application.include_router(today.router)
     application.include_router(screen_time.router)
+    application.include_router(entries.router)
+    application.include_router(captures.router)
     return application
 
 
