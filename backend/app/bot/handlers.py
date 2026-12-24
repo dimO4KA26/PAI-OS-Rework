@@ -97,7 +97,7 @@ async def cmd_start(message: Message, bot_app: "TelegramBotApp") -> None:
     base_url = bot_app.settings.public_base_url
     if base_url:
         parsed = urlsplit(base_url)
-        if parsed.scheme in {"http", "https"} and parsed.netloc:
+        if parsed.scheme == "https" and parsed.netloc:
             markup = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
@@ -219,6 +219,15 @@ async def cmd_review(message: Message, bot_app: "TelegramBotApp") -> None:
     )
 
 
+async def cmd_cancel(message: Message, bot_app: "TelegramBotApp") -> None:
+    user = await _owner_user(bot_app, message)
+    if await bot_app.state.get_clarification(user.id, now=bot_app.clock()) is None:
+        await _send(bot_app, message.chat.id, "Отменять нечего.")
+        return
+    await bot_app.state.clear_clarification(user.id)
+    await _send(bot_app, message.chat.id, "Отменил.")
+
+
 async def _handle_photo(bot_app: "TelegramBotApp", message: Message, user_id: int) -> bool:
     if not message.photo:
         return False
@@ -288,7 +297,7 @@ async def _handle_text(
 ) -> None:
     clarification = await bot_app.state.get_clarification(user_id, now=bot_app.clock())
     if clarification is not None:
-        if text.strip().lower() in {"/cancel", "отмена"}:
+        if text.strip().lower() == "отмена":
             await bot_app.state.clear_clarification(user_id)
             await _send(bot_app, message.chat.id, "Отменил.")
             return
@@ -359,5 +368,6 @@ def create_router() -> Router:
     router.message(Command("device_add"))(cmd_device_add)
     router.message(Command("devices"))(cmd_devices)
     router.message(Command("review"))(cmd_review)
+    router.message(Command("cancel"))(cmd_cancel)
     router.message(F.photo | F.voice | F.audio | F.text | F.caption)(handle_content)
     return router

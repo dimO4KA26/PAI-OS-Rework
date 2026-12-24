@@ -111,6 +111,8 @@ class BotScheduledJobs:
                             Reminder.status == "pending",
                             Reminder.remind_at <= moment,
                             Task.user_id == owner.id,
+                            Task.deleted_at.is_(None),
+                            Task.status != "done",
                         )
                         .order_by(Reminder.remind_at, Reminder.id)
                         .limit(REMINDER_BATCH_SIZE)

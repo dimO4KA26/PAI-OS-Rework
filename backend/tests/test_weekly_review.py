@@ -353,6 +353,63 @@ async def test_cleanup_pending_states_finalizes_albums_and_prunes(database):
 
 
 @pytest.mark.asyncio
+async def test_due_reminders_ignore_deleted_and_done_tasks(database):
+    owner_id, _ = await seed_week(database)
+    gateway = FakeGateway()
+    bot = TelegramBotApp(make_settings(), database, gateway=gateway)
+    jobs = BotScheduledJobs(bot, database, clock=lambda: SUNDAY_EVENING)
+    past = SUNDAY_EVENING - timedelta(minutes=5)
+    async with session_scope(database) as session:
+        deleted = Task(
+            user_id=owner_id, title="Удалённая задача", status="active", deleted_at=past
+        )
+        done = Task(user_id=owner_id, title="Выполненная задача", status="done", completed_at=past)
+        session.add_all([deleted, done])
+        await session.flush()
+        session.add_all(
+            [
+                Reminder(task_id=deleted.id, remind_at=past, status="pending"),
+                Reminder(task_id=done.id, remind_at=past, status="pending"),
+            ]
+        )
+        await session.flush()
+        reminder_ids = [row.id for row in (await session.scalars(select(Reminder))).all()]
+    assert await jobs.send_due_reminders() == 0
+    assert gateway.messages == []
+    async with session_scope(database) as session:
+        rows = list((await session.scalars(select(Reminder))).all())
+        assert [row.id for row in rows] == reminder_ids
+        assert all(row.status == "pending" for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_weekly_review_ignores_archived_habit_checkins(database):
+    owner_id, _ = await seed_week(database)
+    async with session_scope(database) as session:
+        archived = Habit(user_id=owner_id, name="Старая привычка", is_active=False)
+        session.add(archived)
+        await session.flush()
+        for offset in (3, 4):
+            session.add(
+                HabitCheckin(
+                    user_id=owner_id,
+                    habit_id=archived.id,
+                    date=datetime.strptime(WEEK_START, "%Y-%m-%d").date()
+                    + timedelta(days=offset),
+                    completed=True,
+                )
+            )
+    async with session_scope(database) as session:
+        review = await WeeklyReviewService(
+            session, timezone="Europe/Chisinau", clock=lambda: SUNDAY_EVENING
+        ).build_review(owner_id, now=SUNDAY_EVENING)
+    habits = review["facts"]["habits"]
+    assert habits["checkins_count"] == 3
+    assert habits["days_with_checkin"] == 3
+    assert [item["name"] for item in habits["by_habit"]] == ["Зарядка"]
+
+
+@pytest.mark.asyncio
 async def test_review_command_sends_escaped_summary(database):
     owner_id, _ = await seed_week(database)
     gateway = FakeGateway()

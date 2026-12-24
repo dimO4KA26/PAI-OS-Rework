@@ -419,3 +419,49 @@ async def test_scheduler_jobs_registered_with_manager(database):
     async with app.router.lifespan_context(app):
         jobs = app.state.worker_manager.scheduler.jobs
         assert {"weekly_review", "due_reminders", "pending_states_cleanup"} <= set(jobs)
+
+
+@pytest.mark.asyncio
+async def test_close_closes_bot_session(database):
+    app = make_app(database)
+
+    class FakeSession:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    fake = FakeSession()
+    app.state.bot.bot.session = fake
+    await app.state.bot.close()
+    assert fake.closed is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_command_with_and_without_clarification(database):
+    gateway = FakeGateway()
+    app = make_app(database, gateway)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await post(client, make_update("/cancel"))).status_code == 200
+        assert gateway.messages[0]["text"] == "Отменять нечего."
+        assert await get_captures(database) == []
+
+        await post(client, make_update("http://127.0.0.1:8000/admin", update_id=2))
+        assert (await post(client, make_update("/cancel", update_id=3))).status_code == 200
+        assert gateway.messages[-1]["text"] == "Отменил."
+        assert await get_captures(database) == []
+    async with session_scope(database) as session:
+        assert await session.scalar(select(PendingState)) is None
+
+
+@pytest.mark.asyncio
+async def test_start_hides_mini_app_button_for_http_url(database):
+    gateway = FakeGateway()
+    app = make_app(database, gateway, public_base_url="http://example.org")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await post(client, make_update("/start"))).status_code == 200
+    assert gateway.messages[0]["reply_markup"] is None

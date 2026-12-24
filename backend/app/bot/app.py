@@ -108,6 +108,7 @@ class TelegramBotApp:
         return await self.gateway.set_webhook(target, secret)
 
     async def close(self) -> None:
+        await self.bot.session.close()
         close = getattr(self.gateway, "close", None)
         if close is not None:
             await close()

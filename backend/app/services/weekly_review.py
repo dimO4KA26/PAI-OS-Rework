@@ -95,7 +95,10 @@ class WeeklyReviewService:
         habit_repo = HabitRepository(self.session)
         active_habits: list[Habit] = await habit_repo.list_for_user(user_id, active_only=True)
         checkins = await habit_repo.list_checkins_between(user_id, week_start, week_end)
-        done_checkins = [row for row in checkins if row.completed]
+        active_habit_ids = {habit.id for habit in active_habits}
+        done_checkins = [
+            row for row in checkins if row.completed and row.habit_id in active_habit_ids
+        ]
         per_habit = Counter(row.habit_id for row in done_checkins)
 
         workouts = list(
