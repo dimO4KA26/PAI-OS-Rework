@@ -1,1 +1,0 @@
-SELECT id, external_id, platform, title, description, transcript, summary, status FROM captures ORDER BY id DESC LIMIT 5;

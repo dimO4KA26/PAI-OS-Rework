@@ -10,6 +10,7 @@ _SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b([\w-]*(?:key|token|secret|password)[\w-]*)(\s*[:=]\s*)([^\s&,;]+)"
 )
 _BEARER = re.compile(r"(?i)\b(bearer|tma|telegram)(\s+)([^\s,;]+)")
+_SECRET_NAME = re.compile(r"(?i)^[\w-]*(?:key|token|secret|password)[\w-]*$")
 
 
 def mask_secrets(message: str, secret_values: tuple[str, ...] | None = None) -> str:
@@ -20,6 +21,30 @@ def mask_secrets(message: str, secret_values: tuple[str, ...] | None = None) -> 
     return _SECRET_ASSIGNMENT.sub(lambda match: f"{match[1]}{match[2]}{REDACTED}", message)
 
 
+def _mask_known(message: str, secrets: tuple[str, ...]) -> str:
+    for value in secrets:
+        if value:
+            message = message.replace(value, REDACTED)
+    return message
+
+
+def _mask_argument(value: object, secrets: tuple[str, ...]) -> object:
+    if isinstance(value, str):
+        return mask_secrets(value, secrets)
+    if isinstance(value, tuple):
+        return tuple(_mask_argument(item, secrets) for item in value)
+    if isinstance(value, list):
+        return [_mask_argument(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: REDACTED
+            if isinstance(key, str) and _SECRET_NAME.fullmatch(key) and item not in (None, "")
+            else _mask_argument(item, secrets)
+            for key, item in value.items()
+        }
+    return value
+
+
 class SecretMaskingFilter(logging.Filter):
     def __init__(self, settings: Settings | None = None) -> None:
         super().__init__()
@@ -27,8 +52,11 @@ class SecretMaskingFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         secrets = get_secret_values(self.settings)
-        record.msg = mask_secrets(record.getMessage(), secrets)
-        record.args = ()
+        if record.args:
+            record.msg = _mask_known(str(record.msg), secrets)
+            record.args = _mask_argument(record.args, secrets)
+        else:
+            record.msg = mask_secrets(str(record.msg), secrets)
         if record.exc_info:
             record.exc_text = mask_secrets(
                 logging.Formatter().formatException(record.exc_info), secrets

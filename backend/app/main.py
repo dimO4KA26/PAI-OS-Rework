@@ -5,11 +5,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.ai import AIRouter
 from app.api import devices, health
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.version import get_build_info
 from app.db.engine import create_engine, create_session_factory, ensure_database_directory
+from app.workers.manager import WorkerManager
 
 
 def create_app(
@@ -29,9 +31,17 @@ def create_app(
         else:
             application.state.session_factory = session_factory
         application.state.build_info = await get_build_info()
+        router = AIRouter(settings)
+        manager = WorkerManager(application.state.session_factory, settings, router)
+        application.state.ai_router = router
+        application.state.worker_manager = manager
         try:
+            await manager.recover_stale_captures()
+            manager.start()
             yield
         finally:
+            await manager.stop()
+            await router.aclose()
             if engine is not None:
                 await engine.dispose()
 

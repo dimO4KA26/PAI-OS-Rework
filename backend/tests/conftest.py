@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 import pytest
 import pytest_asyncio
 
+from app.core import paths
 from app.core.time import UTC, utc_now
 from app.db import Base, create_engine, create_session_factory
 
@@ -47,6 +48,16 @@ def sign_init_data():
         return urlencode(values)
 
     return sign
+
+
+@pytest.fixture
+def capture_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "PROJECT_ROOT", tmp_path)
+    video = tmp_path / "data" / "tmp" / "video"
+    uploads = tmp_path / "data" / "uploads"
+    video.mkdir(parents=True)
+    uploads.mkdir(parents=True)
+    return video, uploads
 
 
 @pytest.fixture
