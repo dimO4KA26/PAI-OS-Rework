@@ -1,5 +1,7 @@
 """Base (entries) business logic: categories, filters, movies and products."""
 
+from urllib.parse import urlsplit
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import mask_secrets
@@ -13,7 +15,7 @@ CATEGORY_KIND: dict[str, str | None] = {
     "movie": "movie",
     "product": "product",
 }
-KINDS = frozenset({"note", "video", "movie", "product"})
+KINDS = frozenset({"note", "entry", "video", "movie", "product"})
 MOVIE_STATUSES = ("want", "watched")
 PRODUCT_STATUSES = ("want", "bought")
 
@@ -53,6 +55,32 @@ def _clean_text(value: object, name: str, max_length: int) -> str:
     value = value.strip()
     if len(value) > max_length:
         raise EntryValidationError(f"{name} is too long")
+    return value
+
+
+def _clean_url(value: object, name: str) -> str:
+    """Allow an empty value or a plain http(s) URL; reject javascript:/data:/etc."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise EntryValidationError(f"{name} must be a string")
+    value = value.strip()
+    if not value:
+        return ""
+    if len(value) > 2048:
+        raise EntryValidationError(f"{name} is too long")
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+    except ValueError as exc:
+        raise EntryValidationError(f"{name} must be an http(s) URL") from exc
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise EntryValidationError(f"{name} must be an http(s) URL")
     return value
 
 
@@ -105,7 +133,9 @@ def _clean_metadata(kind: str, metadata: dict) -> dict:
         elif key == "tmdb_id":
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise EntryValidationError("tmdb_id must be a positive integer")
-        elif key in {"note", "poster_url", "overview", "image_url", "description"}:
+        elif key in {"poster_url", "image_url"}:
+            value = _clean_url(value, key)
+        elif key in {"note", "overview", "description"}:
             if value is None:
                 value = ""
             elif not isinstance(value, str):

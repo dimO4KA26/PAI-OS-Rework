@@ -27,7 +27,7 @@ router = APIRouter(prefix="/api/v1/entries", tags=["entries"])
 Category = Literal["recent", "video", "movie", "product"]
 MovieStatus = Literal["want", "watched"]
 ProductStatus = Literal["want", "bought"]
-EntryKind = Literal["note", "video", "movie", "product"]
+EntryKind = Literal["note", "entry", "video", "movie", "product"]
 
 
 class EntryOut(BaseModel):

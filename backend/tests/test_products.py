@@ -86,6 +86,33 @@ def test_shop_matching_and_search_links():
     )
 
 
+def test_unverified_fill_alternates_local_shops_and_giants():
+    offers = build_candidates([], query="телефон")
+    assert len(offers) == 5
+    flags = [shop_for_url(offer.url).giant for offer in offers]
+    assert flags == [False, True, False, True, False]
+    assert sum(flags) == 2
+    assert all(offer.verified is False and offer.price is None for offer in offers)
+
+
+def test_unverified_grounded_links_also_interleave_giants():
+    chunks = parse_grounding_chunks(
+        gemini_raw(
+            ("https://999.md/ru/listing/1", "Телефон в наличии"),
+            ("https://price.md/telefon", "Телефон в наличии"),
+            ("https://darwin.md/telefon", "Телефон в наличии"),
+            ("https://enter.online/telefon", "Телефон в наличии"),
+            ("https://www.amazon.de/dp/B1", "Phone in stock"),
+            ("https://www.emag.ro/telefon/pd/1", "Telefon in stoc"),
+        )
+    )
+    offers = build_candidates(chunks, query="телефон")
+    assert len(offers) == 5
+    giants = [offer.source_name for offer in offers if shop_for_url(offer.url).giant]
+    assert giants, "giants must be mixed into unverified results too"
+    assert len(giants) >= 1
+
+
 def test_build_candidates_marks_only_grounded_prices_as_verified():
     chunks = parse_grounding_chunks(
         gemini_raw(

@@ -268,3 +268,61 @@ async def test_movie_enrichment_unavailable_keeps_entry_clean(database, sign_ini
         assert "poster_url" not in entry.metadata_json
         assert "overview" not in entry.metadata_json
         assert entry.metadata_json["tmdb_status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_capture_entry_kind_passes_validation(database, sign_init_data):
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        entry = await EntryRepository(session).create(
+            owner.id, title="Заметка из capture", kind="entry", source="text"
+        )
+        entry_id = entry.id
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    async with client_for(app) as client:
+        patched = await client.patch(
+            f"/api/v1/entries/{entry_id}", json={"note": "проверено"}, headers=headers
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["kind"] == "entry"
+        created = await client.post(
+            "/api/v1/entries",
+            json={"kind": "entry", "title": "Ещё заметка"},
+            headers=headers,
+        )
+        assert created.status_code == 201, created.text
+        assert created.json()["kind"] == "entry"
+
+
+@pytest.mark.asyncio
+async def test_poster_and_image_urls_allow_only_http(database, sign_init_data):
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    async with client_for(app) as client:
+        created = await client.post(
+            "/api/v1/entries", json={"kind": "movie", "title": "Матрица"}, headers=headers
+        )
+        entry_id = created.json()["id"]
+        for value in ("javascript:alert(1)", "data:image/png;base64,AAAA", "ftp://x/y.jpg"):
+            bad = await client.patch(
+                f"/api/v1/entries/{entry_id}",
+                json={"poster_url": value},
+                headers=headers,
+            )
+            assert bad.status_code == 422, value
+        good = await client.patch(
+            f"/api/v1/entries/{entry_id}",
+            json={"poster_url": "https://image.tmdb.org/t/p/w500/p.jpg", "image_url": ""},
+            headers=headers,
+        )
+        assert good.status_code == 200, good.text
+        assert good.json()["poster_url"] == "https://image.tmdb.org/t/p/w500/p.jpg"
+        assert good.json()["image_url"] == ""
+
+        bad_product = await client.post(
+            "/api/v1/entries",
+            json={"kind": "product", "title": "Телефон", "image_url": "javascript:alert(1)"},
+            headers=headers,
+        )
+        assert bad_product.status_code == 422

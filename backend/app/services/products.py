@@ -188,40 +188,44 @@ def _sort_key(offer: OfferCandidate) -> tuple[int, float]:
     return (0 if offer.currency == "MDL" else 1, offer.price or 0.0)
 
 
-def _dedupe(offers: list[OfferCandidate]) -> list[OfferCandidate]:
-    seen: set[str] = set()
-    result: list[OfferCandidate] = []
-    for offer in offers:
-        key = _host(offer.url) or offer.url
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(offer)
-    return result
-
-
 def _is_giant(offer: OfferCandidate) -> bool:
     shop = shop_for_url(offer.url)
     return bool(shop and shop.giant)
+
+
+def _alternate(local: list, giants: list):
+    """Yield local items and giants one by one, always starting with a local one."""
+    index = 0
+    while index < len(local) or index < len(giants):
+        if index < len(local):
+            yield local[index]
+        if index < len(giants):
+            yield giants[index]
+        index += 1
+
+
+def _interleave(offers: list[OfferCandidate]) -> list[OfferCandidate]:
+    return list(
+        _alternate(
+            [offer for offer in offers if not _is_giant(offer)],
+            [offer for offer in offers if _is_giant(offer)],
+        )
+    )
 
 
 def _pick(offers: list[OfferCandidate]) -> list[OfferCandidate]:
     """Cheapest verified offers first, mixing local Moldova shops with giants."""
     verified = sorted((offer for offer in offers if offer.verified), key=_sort_key)
     unverified = [offer for offer in offers if not offer.verified]
-    local = [offer for offer in verified if not _is_giant(offer)]
-    giants = [offer for offer in verified if _is_giant(offer)]
     picked: list[OfferCandidate] = []
-    while len(picked) < MAX_OFFERS and (local or giants):
-        if local:
-            picked.append(local.pop(0))
-        if len(picked) < MAX_OFFERS and giants:
-            picked.append(giants.pop(0))
-    for offer in _dedupe([*unverified, *picked]):
+    for offer in _interleave(verified):
         if len(picked) >= MAX_OFFERS:
             break
-        if offer not in picked:
-            picked.append(offer)
+        picked.append(offer)
+    for offer in _interleave(unverified):
+        if len(picked) >= MAX_OFFERS:
+            break
+        picked.append(offer)
     return picked
 
 
@@ -260,11 +264,13 @@ def build_candidates(
         offers.append(verified[0] if verified else items[0])
     picked = _pick(offers)
     present = {_host(offer.url) for offer in picked}
-    for shop in SHOPS:
+    missing = [shop for shop in SHOPS if shop.domain not in present]
+    for shop in _alternate(
+        [shop for shop in missing if not shop.giant],
+        [shop for shop in missing if shop.giant],
+    ):
         if len(picked) >= MAX_OFFERS:
             break
-        if shop.domain in present:
-            continue
         picked.append(
             OfferCandidate(
                 source_name=shop.name,
@@ -272,7 +278,6 @@ def build_candidates(
                 verified=False,
             )
         )
-        present.add(shop.domain)
     return picked[:MAX_OFFERS]
 
 
