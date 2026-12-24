@@ -10,11 +10,11 @@
 
 \## Этап 0 — Инициализация и каркас (`chore/init`)
 
-\- \[ ] Создать чистую структуру папок (`backend/`, `frontend/`, `agents/windows/`, `infra/`, `docs/`), `VERSION` (`0.1.0`), `.env.example` (все роли AI, `TIMEZONE=Europe/Chisinau`, `VIDEO\_CONCURRENCY=1`, `TMDB\_API\_KEY`, `WEBHOOK\_SECRET`, `OWNER\_TELEGRAM\_ID`).
+\- \[x] Создать чистую структуру папок (`backend/`, `frontend/`, `agents/windows/`, `infra/`, `docs/`), `VERSION` (`0.1.0`), `.env.example` (все роли AI, `TIMEZONE=Europe/Chisinau`, `VIDEO\_CONCURRENCY=1`, `TMDB\_API\_KEY`, `WEBHOOK\_SECRET`, `OWNER\_TELEGRAM\_ID`).
 
-\- \[ ] Сделать `git init`, первый безопасный коммит в `main`.
+\- \[x] Сделать `git init`, первый безопасный коммит в `main`.
 
-\- \[ ] Проверка: `git status` чистый, в коммите нет секретов.
+\- \[x] Проверка: `git status` чистый, в коммите нет секретов.
 
 
 
