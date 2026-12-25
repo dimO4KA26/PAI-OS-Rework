@@ -7,9 +7,11 @@ through ``AIRouter.vision``. Every blocking call is wrapped in ``asyncio.to_thre
 import asyncio
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -48,18 +50,237 @@ IMAGE_MIME = {
     ".heic": "image/heic",
     ".gif": "image/gif",
 }
+# Whisper (Groq) accepts flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav and webm.
+# The MIME type MUST follow the real file extension: sending an m4a/webm
+# container as ``audio/mpeg`` makes the API guess wrong and Whisper can
+# answer with a garbage/hallucinated English loop.
+AUDIO_MIME = {
+    ".mp3": "audio/mpeg",
+    ".mpga": "audio/mpeg",
+    ".mpeg": "audio/mpeg",
+    ".mp4": "audio/mp4",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".webm": "audio/webm",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+}
+DEFAULT_AUDIO_MIME = "audio/mpeg"
+# A real speech clip is tens of KiB even at 128 kbps; anything below this is
+# an empty/partial container (yt-dlp aborted, site returned a stub).
+MIN_AUDIO_BYTES = 4 * 1024
+# 16 kHz mono is exactly what Whisper expects; 128 kbps keeps the speech
+# intelligible instead of the old aggressive 64 kbps compression.
+AUDIO_POSTPROCESSOR_ARGS = ("-ar", "16000", "-ac", "1")
+NOTHING_RECOGNIZED_TEXT = "Речь и текст на видео не распознаны"
+
+# Whisper loop/hallucination heuristics (see ``is_whisper_hallucination``).
+HALLUCINATION_MIN_WORDS = 6
+HALLUCINATION_MAX_PHRASE = 4
+HALLUCINATION_MIN_REPEATS = 3
+HALLUCINATION_PHRASE_COVERAGE = 0.6
+HALLUCINATION_UNIQUE_MIN_WORDS = 12
+HALLUCINATION_UNIQUE_RATIO = 0.4
+
+# Service meta tags the model invents when a section is empty
+# ("#Thank you", "#повтор", "#нет слайдов", "#нет комментариев").
+SERVICE_TAG_PARTS = (
+    "thank you",
+    "thanks",
+    "спасибо",
+    "нет слайд",
+    "нет коммент",
+    "нет текст",
+    "нет речи",
+    "не распознан",
+    "транскрибац",
+    "транскрипт",
+    "transcri",
+    "no slide",
+    "no comment",
+    "no text",
+    "no speech",
+    "repeat",
+    "повтор",
+    "субтит",
+    "subtitle",
+    "whisper",
+    "asr",
+)
 
 SLIDE_PROMPT = (
     "Прочитай весь текст с этого изображения дословно, без выдуманных деталей. "
     "Если текста нет — ответь пустой строкой."
 )
 SUMMARY_PROMPT = (
-    "Составь выжимку видео по фактам. Ответь строго JSON с полями "
+    "Составь выжимку видео строго по фактам. Ответь только JSON с полями "
     "description (короткое описание, 1 предложение), summary (выжимка 3-6 пунктов), "
-    "tags (3-8 коротких тегов). Не придумывай факты, которых нет во вводе.\n\n"
+    "tags (3-8 коротких тегов, это темы видео, а не названия полей).\n"
+    "Опирайся только на заголовок, описание автора, транскрибацию, текст слайдов "
+    "и комментарии ниже. Не придумывай факты.\n"
+    "Запрещены служебные пометки о процессе — их нельзя писать ни в description, "
+    "ни в summary, ни в tags: «нет слайдов», «нет комментариев», «транскрибация», "
+    "«транскрипт», «повтор», «Thank you», «asr», «whisper», «шум», «не распознано». "
+    "Пустые разделы просто не упоминай.\n"
+    f"Если данных нет вообще (пустая транскрибация, нет слайдов и нет описания) — "
+    f'верни description="{NOTHING_RECOGNIZED_TEXT}", '
+    f'summary="{NOTHING_RECOGNIZED_TEXT}", tags=[].\n\n'
     "Заголовок: {title}\nОписание автора: {description}\n"
     "Транскрибация: {transcript}\nТекст слайдов: {slides}\nКомментарии: {comments}"
 )
+
+
+def _normalized_words(text: str) -> list[str]:
+    """Lowercase word tokens without punctuation (Cyrillic and Latin alike)."""
+    return [word for word in re.findall(r"[^\W_]+", text.lower()) if word]
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """Detect a Whisper loop/hallucination such as "so Thank you. so Thank you.".
+
+    Pure and deliberately conservative: normal Russian or English speech must
+    pass untouched. Only two signals are used:
+
+    * a short phrase (1-4 words) is repeated 3+ times and covers most of the
+      transcript — the classic "Thank you. Thank you. Thank you…" loop;
+    * a long transcript has almost no unique words (garbage instead of speech).
+
+    Short transcripts are never judged on repetition alone: a clip that really
+    says "спасибо" or "thank you" once must not be thrown away.
+    """
+    words = _normalized_words(text or "")
+    total = len(words)
+    if total < HALLUCINATION_MIN_WORDS:
+        return False
+    for size in range(1, HALLUCINATION_MAX_PHRASE + 1):
+        phrases = Counter(tuple(words[index : index + size]) for index in range(total - size + 1))
+        repeats = max(phrases.values(), default=0)
+        if (
+            repeats >= HALLUCINATION_MIN_REPEATS
+            and repeats * size / total >= HALLUCINATION_PHRASE_COVERAGE
+        ):
+            return True
+    distinct = len(set(words))
+    return (
+        total >= HALLUCINATION_UNIQUE_MIN_WORDS
+        and distinct / total <= HALLUCINATION_UNIQUE_RATIO
+    )
+
+
+def audio_mime_type(value: str | Path) -> str:
+    """MIME type from the real file extension, never a blind ``audio/mpeg``."""
+    return AUDIO_MIME.get(Path(str(value)).suffix.lower(), DEFAULT_AUDIO_MIME)
+
+
+def _float_or_none(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if number > 0 else None
+
+
+def _duration_text(value: float | None) -> str:
+    return f"{value:.1f}s" if isinstance(value, int | float) else "unknown"
+
+
+def _probe_audio(path: Path) -> tuple[float | None, bool | None]:
+    """``(duration_seconds, has_audio_stream)`` from ffprobe (blocking).
+
+    ``(None, None)`` means "unknown" — ffprobe is missing, the file cannot be
+    decoded or the output is unusable. Only a successful probe with at least
+    one stream may report that the container really has no audio track, so a
+    broken probe can never discard a good download.
+    """
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, None
+    if completed.returncode != 0:
+        return None, None
+    try:
+        payload = json.loads(completed.stdout or b"{}")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    streams = [item for item in payload.get("streams") or [] if isinstance(item, dict)]
+    if not streams:
+        return None, None
+    has_audio = any(item.get("codec_type") == "audio" for item in streams)
+    container = payload.get("format") if isinstance(payload.get("format"), dict) else {}
+    duration = _float_or_none(container.get("duration"))
+    if duration is None:
+        duration = next(
+            (
+                value
+                for value in (_float_or_none(item.get("duration")) for item in streams)
+                if value is not None
+            ),
+            None,
+        )
+    return duration, has_audio
+
+
+def _audio_stats(path: Path) -> tuple[int, float | None, bool | None]:
+    """``(bytes, duration_seconds, has_audio_stream)`` for a downloaded file."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    duration, has_audio = _probe_audio(path)
+    return size, duration, has_audio
+
+
+def _extract_audio_ffmpeg(video_path: Path, workdir: Path) -> Path | None:
+    """Recover the audio track from a downloaded video with ffmpeg (blocking)."""
+    target = Path(workdir) / "recovered.mp3"
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(video_path),
+                "-vn",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-b:a",
+                "128k",
+                str(target),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return target if target.is_file() and target.stat().st_size > 0 else None
 
 
 class VideoEnrichmentError(RuntimeError):
@@ -242,14 +463,21 @@ class YtDlpDownloader:
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": "64",
+                    # 128 kbps instead of the old 64: speech stays intelligible.
+                    "preferredquality": "128",
                 }
             ]
+            # 16 kHz mono — the native Whisper input; no extra compression.
+            options["postprocessor_args"] = list(AUDIO_POSTPROCESSOR_ARGS)
         else:
             options["format"] = "worst[ext=mp4]/worst/best"
         with yt_dlp.YoutubeDL(options) as ydl:
             ydl.extract_info(url, download=True)
-        files = sorted(Path(workdir).glob(f"{kind}.*"))
+        files = sorted(
+            path
+            for path in Path(workdir).glob(f"{kind}.*")
+            if path.is_file() and not path.name.endswith(".part")
+        )
         return files[0] if files else None
 
     def download_audio(self, url: str, workdir: Path) -> Path | None:
@@ -338,13 +566,31 @@ def _text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def is_service_tag(tag: str) -> bool:
+    """True for meta tags about the pipeline itself ("нет слайдов", "Thank you")."""
+    normalized = " ".join(_normalized_words(tag))
+    if not normalized:
+        return True
+    return any(part in normalized for part in SERVICE_TAG_PARTS)
+
+
 def _tags(value: object) -> list[str]:
+    """Clean card tags: no service meta tags, no duplicates, max 8."""
     if not isinstance(value, list):
         return []
     tags: list[str] = []
+    seen: set[str] = set()
     for item in value:
-        if isinstance(item, str) and item.strip():
-            tags.append(item.strip().lstrip("#")[:40])
+        if not isinstance(item, str):
+            continue
+        tag = item.strip().lstrip("#").strip()
+        if not tag or is_service_tag(tag):
+            continue
+        key = tag.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        tags.append(tag[:40])
     return tags[:8]
 
 
@@ -361,6 +607,18 @@ class VideoEnrichment:
     status: str = "done"
     metadata: dict = field(default_factory=dict)
     errors: dict = field(default_factory=dict)
+
+
+@dataclass
+class TranscriptionResult:
+    """Whisper outcome plus the diagnostics that go into the card metadata."""
+
+    text: str = ""
+    language: str | None = None
+    duration_seconds: float | None = None
+    attempts: int = 0
+    status: str = "skipped"
+    warning: str | None = None
 
 
 class VideoPipeline:
@@ -396,27 +654,194 @@ class VideoPipeline:
             return
         await asyncio.to_thread(shutil.rmtree, safe, True)
 
-    async def _transcribe(self, audio_path: Path, errors: dict) -> str:
+    async def _prepare_audio(
+        self, url: str, workdir: Path, errors: dict, details: dict
+    ) -> Path | None:
+        """Download the audio track and recover it from the video if it is broken.
+
+        ``details`` is filled with safe diagnostics only (extension, MIME,
+        size, duration, source) — never the URL, query string or tokens.
+        """
+        try:
+            audio_path = await asyncio.to_thread(self.downloader.download_audio, url, workdir)
+        except Exception as exc:
+            _error(errors, "audio_download", exc)
+            details["status"] = "download_failed"
+            return None
+        if audio_path is None:
+            details["status"] = "unavailable"
+            return None
+        path = Path(audio_path)
+        size, duration, has_audio = await asyncio.to_thread(_audio_stats, path)
+        if size >= MIN_AUDIO_BYTES and has_audio is not False:
+            details.update(
+                {
+                    "status": "ok",
+                    "source": "yt-dlp",
+                    "extension": path.suffix.lower(),
+                    "mime_type": audio_mime_type(path),
+                    "bytes": size,
+                    "duration_seconds": duration,
+                }
+            )
+            logger.info(
+                "Audio downloaded: ext=%s mime=%s bytes=%d duration=%s",
+                details["extension"] or "unknown",
+                details["mime_type"],
+                size,
+                _duration_text(duration),
+            )
+            return path
+        logger.warning(
+            "Downloaded audio looks empty or unreadable (bytes=%d, audio_stream=%s): "
+            "extracting audio from the video with ffmpeg",
+            size,
+            has_audio,
+        )
+        recovered = await self._recover_audio(url, workdir, errors)
+        if recovered is None:
+            details.update(
+                {
+                    "status": "empty",
+                    "source": "yt-dlp",
+                    "extension": path.suffix.lower(),
+                    "mime_type": audio_mime_type(path),
+                    "bytes": size,
+                    "duration_seconds": duration,
+                }
+            )
+            return None
+        size, duration, has_audio = await asyncio.to_thread(_audio_stats, recovered)
+        details.update(
+            {
+                "status": "recovered",
+                "source": "ffmpeg-video",
+                "extension": recovered.suffix.lower(),
+                "mime_type": audio_mime_type(recovered),
+                "bytes": size,
+                "duration_seconds": duration,
+            }
+        )
+        logger.info(
+            "Audio recovered from video: ext=%s mime=%s bytes=%d duration=%s",
+            details["extension"],
+            details["mime_type"],
+            size,
+            _duration_text(duration),
+        )
+        return recovered
+
+    async def _recover_audio(self, url: str, workdir: Path, errors: dict) -> Path | None:
+        try:
+            video = await asyncio.to_thread(self.downloader.download_video, url, workdir)
+        except Exception as exc:
+            _error(errors, "audio_recovery", exc)
+            return None
+        if video is None:
+            logger.warning("Audio recovery skipped: no video file to extract from")
+            return None
+        recovered = await asyncio.to_thread(_extract_audio_ffmpeg, Path(video), workdir)
+        if recovered is None:
+            logger.warning("Audio recovery failed: ffmpeg is unavailable or the track is silent")
+        return recovered
+
+    async def _whisper_request(
+        self,
+        data: bytes,
+        filename: str,
+        mime: str,
+        errors: dict,
+        step: str,
+        *,
+        language: str | None = None,
+    ) -> tuple[str, dict]:
+        """One Whisper call; returns the text plus language/duration diagnostics."""
+        try:
+            response = await self.router.audio(
+                data,
+                audio_filename=filename,
+                audio_mime_type=mime,
+                audio_language=language,
+            )
+        except (AIConfigurationError, AIProviderError) as exc:
+            _error(errors, step, exc)
+            return "", {}
+        text = response.text.strip()
+        info = {
+            "language": getattr(response, "language", None),
+            "duration": getattr(response, "duration", None),
+        }
+        logger.info(
+            "Whisper response: requested_language=%s detected_language=%s duration=%s words=%d",
+            language or "auto",
+            info["language"] or "unknown",
+            _duration_text(info["duration"]),
+            len(_normalized_words(text)),
+        )
+        return text, info
+
+    async def _transcribe(self, audio_path: Path, errors: dict) -> TranscriptionResult:
+        """Transcribe deterministically; retry once with ``language="ru"`` on a loop.
+
+        Auto-detection is kept as the default. If the text looks like a Whisper
+        hallucination (a repeated short phrase, no unique words), the exact
+        same audio is sent again with ``language="ru"`` because the real-world
+        failure was Russian speech "detected" as a looping English "Thank you".
+        A successful retry wins; if both attempts are garbage the transcript is
+        cleared and a soft warning is stored instead of failing the card.
+        """
         if self.router is None:
             errors["audio"] = {"type": "AIConfigurationError", "message": "AI router is not set"}
-            return ""
+            return TranscriptionResult()
         if not audio_path.is_file():
-            return ""
+            return TranscriptionResult()
         size = await asyncio.to_thread(lambda: audio_path.stat().st_size)
         if size > MAX_AUDIO_BYTES:
             errors["audio"] = {"type": "VideoEnrichmentError", "message": "Audio is too large"}
-            return ""
+            return TranscriptionResult()
+        if not size:
+            return TranscriptionResult(status="empty", warning="Аудиофайл пустой")
         data = await asyncio.to_thread(audio_path.read_bytes)
-        suffix = audio_path.suffix.lower() or ".mp3"
-        mime = "audio/ogg" if suffix == ".ogg" else "audio/mpeg"
-        try:
-            response = await self.router.audio(
-                data, audio_filename=f"audio{suffix}", audio_mime_type=mime
-            )
-        except (AIConfigurationError, AIProviderError) as exc:
-            _error(errors, "audio", exc)
-            return ""
-        return response.text.strip()
+        mime = audio_mime_type(audio_path)
+        filename = f"audio{audio_path.suffix.lower() or '.mp3'}"
+        probed_duration, _ = await asyncio.to_thread(_probe_audio, audio_path)
+        logger.info(
+            "Sending audio to Whisper: ext=%s mime=%s bytes=%d duration=%s",
+            audio_path.suffix.lower() or ".mp3",
+            mime,
+            size,
+            _duration_text(probed_duration),
+        )
+        text, info = await self._whisper_request(data, filename, mime, errors, "audio")
+        result = TranscriptionResult(
+            text=text,
+            language=info.get("language"),
+            duration_seconds=info.get("duration") or probed_duration,
+            attempts=1,
+            status="ok" if text else "empty",
+        )
+        if not text or not is_whisper_hallucination(text):
+            return result
+        logger.warning(
+            "Whisper output looks like a repetition loop (language=%s, words=%d): "
+            "retrying once with language='ru'",
+            result.language or "unknown",
+            len(_normalized_words(text)),
+        )
+        retry_text, retry_info = await self._whisper_request(
+            data, filename, mime, errors, "audio_retry", language="ru"
+        )
+        result.attempts = 2
+        if retry_text and not is_whisper_hallucination(retry_text):
+            result.text = retry_text
+            result.language = retry_info.get("language") or "ru"
+            result.duration_seconds = retry_info.get("duration") or result.duration_seconds
+            return result
+        logger.warning("Whisper retry with language='ru' is garbage too: transcript cleared")
+        result.text = ""
+        result.status = "hallucination"
+        result.warning = "Распознавание речи вернуло зацикленный текст, транскрибация очищена"
+        return result
 
     async def _read_slides(
         self, urls: list[str], errors: dict, client: httpx.AsyncClient
@@ -560,31 +985,37 @@ class VideoPipeline:
             slides = _image_urls(info)
             transcript = ""
             slide_texts: list[str] = []
+            audio_details: dict = {}
+            transcription = TranscriptionResult()
             if slides:
+                audio_details["status"] = "skipped"
                 slide_texts = await self._read_slides(slides, errors, client)
             else:
-                try:
-                    audio_path = await asyncio.to_thread(
-                        self.downloader.download_audio, url, workdir
-                    )
-                except Exception as exc:
-                    _error(errors, "audio_download", exc)
-                    audio_path = None
-                if audio_path:
-                    transcript = await self._transcribe(Path(audio_path), errors)
+                audio_path = await self._prepare_audio(url, workdir, errors, audio_details)
+                if audio_path is not None:
+                    transcription = await self._transcribe(audio_path, errors)
+                    transcript = transcription.text
             frame_meta: dict = {}
             frame_scan = await self._scan_frames(url, workdir, errors, frame_meta)
             comments, comments_status = await self._comments(url, errors)
-            data = await self._summarize(
-                info,
-                title=title,
-                description=description,
-                transcript=transcript,
-                slide_texts=slide_texts,
-                comments=comments,
-                errors=errors,
-                steps=steps,
-            )
+            if description or transcript or any(slide_texts) or comments:
+                data = await self._summarize(
+                    info,
+                    title=title,
+                    description=description,
+                    transcript=transcript,
+                    slide_texts=slide_texts,
+                    comments=comments,
+                    errors=errors,
+                    steps=steps,
+                )
+            else:
+                # Nothing to summarize: never let the model retell noise.
+                data = {
+                    "description": NOTHING_RECOGNIZED_TEXT,
+                    "summary": NOTHING_RECOGNIZED_TEXT,
+                }
+                steps["text"] = {"provider": None, "model": None, "status": "skipped"}
             summary = _text(data.get("summary")) or description or transcript[:500]
             tags = _tags(data.get("tags"))
             short_description = _text(data.get("description")) or description
@@ -597,6 +1028,11 @@ class VideoPipeline:
                 "summary": summary,
                 "tags": tags,
                 "transcript": transcript,
+                "transcript_language": transcription.language,
+                "transcript_duration_seconds": transcription.duration_seconds,
+                "transcript_attempts": transcription.attempts,
+                "transcript_status": transcription.status,
+                "audio": audio_details,
                 "slide_texts": slide_texts,
                 "slide_count": len(slides),
                 "comments": comments,
@@ -617,6 +1053,8 @@ class VideoPipeline:
                 "enrichment_status": status,
                 "ai_steps": steps,
             }
+            if transcription.warning:
+                metadata["transcript_warning"] = transcription.warning
             if errors:
                 metadata["enrichment_errors"] = errors
             return VideoEnrichment(

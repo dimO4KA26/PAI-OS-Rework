@@ -14,6 +14,9 @@ from app.db.repositories import CaptureRepository, UserRepository
 from app.services.captures import VideoCaptureProcessor
 
 VIDEO_URL = "https://www.youtube.com/watch?v=abc123"
+# Real mp3 clips are tens of KiB; a fake payload must not look "suspiciously
+# small", otherwise the pipeline correctly falls back to ffmpeg recovery.
+AUDIO_PAYLOAD = b"ID3" + b"\x00" * (8 * 1024)
 
 
 @pytest.fixture(autouse=True)
@@ -35,17 +38,39 @@ INFO = {
 
 
 class FakeRouter:
-    def __init__(self, *, unavailable=(), summary=None, vision_text="Текст со слайда"):
+    def __init__(
+        self,
+        *,
+        unavailable=(),
+        summary=None,
+        vision_text="Текст со слайда",
+        audio_texts=None,
+    ):
         self.unavailable = set(unavailable)
         self.calls = []
         self.summary = summary
         self.vision_text = vision_text
+        self.audio_texts = list(audio_texts) if audio_texts else ["spoken words"]
+        self.audio_kwargs: list[dict] = []
 
     async def audio(self, audio, **kwargs):
         self.calls.append(("audio", audio))
+        self.audio_kwargs.append(kwargs)
         if "audio" in self.unavailable:
             raise AIConfigurationError("Audio provider is not configured")
-        return AIResponse("spoken words", "groq", "whisper", AIRole.audio)
+        index = min(len(self.audio_kwargs) - 1, len(self.audio_texts) - 1)
+        text = self.audio_texts[index]
+        if isinstance(text, Exception):
+            raise text
+        return AIResponse(
+            text=text,
+            provider="groq",
+            model="whisper-large-v3-turbo",
+            role=AIRole.audio,
+            raw={"language": kwargs.get("audio_language") or "english", "duration": 21.5},
+            language=kwargs.get("audio_language") or "english",
+            duration=21.5,
+        )
 
     async def vision(self, prompt, images):
         self.calls.append(("vision", prompt))
@@ -74,12 +99,16 @@ class FakeDownloader:
         metadata_error=None,
         comments_error=None,
         audio=True,
+        audio_payload=None,
+        video_payload=None,
     ):
         self.info = INFO if info is None else info
         self.comments_data = comments or []
         self.metadata_error = metadata_error
         self.comments_error = comments_error
         self.audio = audio
+        self.audio_payload = AUDIO_PAYLOAD if audio_payload is None else audio_payload
+        self.video_payload = video_payload
         self.calls = []
 
     def metadata(self, url):
@@ -99,12 +128,16 @@ class FakeDownloader:
         if not self.audio:
             return None
         path = Path(workdir) / "audio.mp3"
-        path.write_bytes(b"ID3-audio")
+        path.write_bytes(self.audio_payload)
         return path
 
     def download_video(self, url, workdir):
         self.calls.append("download_video")
-        return None
+        if self.video_payload is None:
+            return None
+        path = Path(workdir) / "video.mp4"
+        path.write_bytes(self.video_payload)
+        return path
 
 
 def image_handler(request: httpx.Request) -> httpx.Response:
@@ -496,3 +529,352 @@ async def test_legacy_capture_with_unsupported_url_fails_without_download(
     assert downloader.calls == []  # no yt-dlp, no downloads at all
     assert await entry_for(database, capture_id) is None
     assert list(capture_paths[0].iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Audio preparation: MIME by real extension, safe metadata, empty-file recovery.
+# ---------------------------------------------------------------------------
+def test_audio_mime_type_follows_real_extension():
+    from app.services.video import audio_mime_type
+
+    expected = {
+        "audio.mp3": "audio/mpeg",
+        ".mp3": "audio/mpeg",
+        "/tmp/dir/audio.MP3": "audio/mpeg",
+        "audio.m4a": "audio/mp4",
+        "audio.mp4": "audio/mp4",
+        "audio.webm": "audio/webm",
+        "audio.ogg": "audio/ogg",
+        "audio.opus": "audio/ogg",
+        "audio.wav": "audio/wav",
+        "audio.flac": "audio/flac",
+    }
+    for filename, mime in expected.items():
+        assert audio_mime_type(filename) == mime, filename
+        assert audio_mime_type(Path(filename)) == mime, filename
+    # Unknown/missing extension keeps the Whisper-friendly mp3 default.
+    assert audio_mime_type("audio") == "audio/mpeg"
+
+
+def test_yt_dlp_audio_postprocessor_keeps_quality_and_16khz_mono(tmp_path, monkeypatch):
+    """mp3 at 128 kbps (not 64) plus 16 kHz mono — the Whisper native input."""
+    from app.services.video import AUDIO_POSTPROCESSOR_ARGS, YtDlpDownloader
+
+    captured: dict = {}
+
+    class FakeYDL:
+        def __init__(self, options):
+            captured.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            return {}
+
+    class FakeModule:
+        YoutubeDL = FakeYDL
+
+    downloader = YtDlpDownloader()
+    monkeypatch.setattr(downloader, "_load", lambda: FakeModule)
+    assert downloader.download_audio(VIDEO_URL, tmp_path) is None
+    postprocessor = captured["postprocessors"][0]
+    assert postprocessor["key"] == "FFmpegExtractAudio"
+    assert postprocessor["preferredcodec"] == "mp3"
+    assert postprocessor["preferredquality"] == "128"
+    assert captured["postprocessor_args"] == list(AUDIO_POSTPROCESSOR_ARGS)
+    assert AUDIO_POSTPROCESSOR_ARGS == ("-ar", "16000", "-ac", "1")
+
+
+@pytest.mark.asyncio
+async def test_audio_metadata_is_logged_without_url_or_tokens(
+    database, capture_paths, caplog, monkeypatch
+):
+    """Safe audio diagnostics in logs: extension, MIME, bytes, duration only."""
+    import logging
+
+    from app.services import video as video_module
+
+    monkeypatch.setattr(video_module, "_probe_audio", lambda path: (21.5, True))
+    caplog.set_level(logging.INFO, logger="app.services.video")
+    capture_id = await create_capture(
+        database, {"url": "https://vt.tiktok.com/ZS123/?token=SECRET-TOKEN"}
+    )
+    router = FakeRouter()
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=FakeDownloader()
+        ),
+    )
+    assert "Audio downloaded: ext=.mp3 mime=audio/mpeg bytes=" in caplog.text
+    assert "duration=21.5s" in caplog.text
+    assert "Sending audio to Whisper: ext=.mp3 mime=audio/mpeg" in caplog.text
+    assert "SECRET-TOKEN" not in caplog.text
+    assert "ZS123" not in caplog.text
+    assert router.audio_kwargs[0]["audio_mime_type"] == "audio/mpeg"
+    assert router.audio_kwargs[0]["audio_filename"] == "audio.mp3"
+
+
+@pytest.mark.asyncio
+async def test_empty_audio_download_is_recovered_from_video_by_ffmpeg(
+    database, capture_paths, monkeypatch
+):
+    """A tiny/broken audio file falls back to ffmpeg extraction from the video."""
+    from app.services import video as video_module
+
+    recovered_payload = b"ID3" + b"\x00" * (8 * 1024)
+
+    def fake_extract(source: Path, workdir: Path) -> Path:
+        assert source.name == "video.mp4"
+        target = Path(workdir) / "recovered.mp3"
+        target.write_bytes(recovered_payload)
+        return target
+
+    monkeypatch.setattr(video_module, "_extract_audio_ffmpeg", fake_extract)
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    downloader = FakeDownloader(audio_payload=b"ID3", video_payload=b"\x00\x00\x00 ftypmp42")
+    router = FakeRouter()
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    audio_meta = entry.metadata_json["audio"]
+    assert audio_meta["status"] == "recovered"
+    assert audio_meta["source"] == "ffmpeg-video"
+    assert audio_meta["extension"] == ".mp3"
+    assert audio_meta["mime_type"] == "audio/mpeg"
+    assert audio_meta["bytes"] == len(recovered_payload)
+    assert "video" not in audio_meta  # no URLs, no tokens in metadata
+    assert "download_video" in downloader.calls
+    # The recovered file is what gets transcoded, and the card keeps the text.
+    assert router.audio_kwargs[0]["audio_filename"] == "audio.mp3"
+    assert "spoken words" in entry.content
+    assert entry.metadata_json["transcript_status"] == "ok"
+    assert list(capture_paths[0].iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_audio_track_triggers_ffmpeg_recovery(
+    database, capture_paths, monkeypatch
+):
+    """ffprobe proving "no audio stream" is enough to re-extract from the video."""
+    from app.services import video as video_module
+
+    monkeypatch.setattr(video_module, "_probe_audio", lambda path: (None, False))
+
+    def fake_extract(source: Path, workdir: Path) -> Path:
+        target = Path(workdir) / "recovered.mp3"
+        target.write_bytes(AUDIO_PAYLOAD)
+        return target
+
+    monkeypatch.setattr(video_module, "_extract_audio_ffmpeg", fake_extract)
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    downloader = FakeDownloader(video_payload=b"\x00\x00\x00 ftypmp42")
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            FakeRouter(), settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.metadata_json["audio"]["source"] == "ffmpeg-video"
+    assert "spoken words" in entry.content
+
+
+@pytest.mark.asyncio
+async def test_broken_audio_without_video_keeps_card_and_skips_transcription(
+    database, capture_paths
+):
+    from app.services.video import NOTHING_RECOGNIZED_TEXT
+
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    router = FakeRouter()
+    downloader = FakeDownloader(info={"title": "Тихий клип"}, audio_payload=b"ID3")
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.metadata_json["audio"]["status"] == "empty"
+    assert entry.metadata_json["transcript"] == ""
+    assert router.audio_kwargs == []  # nothing garbage was sent to Whisper
+    assert entry.summary == NOTHING_RECOGNIZED_TEXT
+    assert entry.metadata_json["tags"] == []
+    assert "text" not in [call[0] for call in router.calls]  # model never retells noise
+    assert entry.title == "Тихий клип"
+
+
+# ---------------------------------------------------------------------------
+# Whisper hallucination guard: pure detector + one retry with language="ru".
+# ---------------------------------------------------------------------------
+def test_is_whisper_hallucination_flags_repetition_loops():
+    from app.services.video import is_whisper_hallucination
+
+    loops = [
+        "so Thank you. so Thank you. Thank you…",
+        "Thank you. Thank you. Thank you. Thank you.",
+        "Thank you so much. Thank you so much. Thank you so much. Thank you so much.",
+        "Продолжение следует. Продолжение следует. Продолжение следует.",
+        "so thank you so thank you so thank you thank you",
+        # Long noise with almost no unique words.
+        "и и и вот вот вот так так так ну ну ну да да да вот вот так так ну",
+    ]
+    for text in loops:
+        assert is_whisper_hallucination(text) is True, text
+
+
+def test_is_whisper_hallucination_keeps_normal_speech():
+    from app.services.video import is_whisper_hallucination
+
+    normal = [
+        "Сегодня разберём три упражнения на спину и покажем правильную технику тяги.",
+        "В этом видео я расскажу, как готовить пасту с томатами и базиликом за двадцать минут.",
+        "Смотри, какая штука: берёшь обычный шуруповёрт и получается почти как новый.",
+        "Thank you for watching this video, please subscribe to the channel for more tutorials.",
+        "Today we test three different ways to sharpen a knife at home without special tools.",
+        # Short but legitimate: nothing to judge on repetition alone.
+        "Спасибо!",
+        "Thank you.",
+    ]
+    for text in normal:
+        assert is_whisper_hallucination(text) is False, text
+
+
+@pytest.mark.asyncio
+async def test_pipeline_retries_with_russian_language_after_hallucination(database, capture_paths):
+    """Auto-detect loop → exactly one retry with language="ru" → Russian text wins."""
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    router = FakeRouter(
+        audio_texts=[
+            "so Thank you. so Thank you. Thank you…",
+            "Сегодня разберём три упражнения на спину и покажем правильную технику тяги.",
+        ]
+    )
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=FakeDownloader()
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert len(router.audio_kwargs) == 2
+    assert router.audio_kwargs[0]["audio_language"] is None  # auto-detect first
+    assert router.audio_kwargs[1]["audio_language"] == "ru"  # single retry
+    metadata = entry.metadata_json
+    assert metadata["transcript_attempts"] == 2
+    assert metadata["transcript_language"] == "ru"
+    assert metadata["transcript_status"] == "ok"
+    assert "упражнения на спину" in metadata["transcript"]
+    assert "Thank you" not in metadata["transcript"]
+    assert "Thank you" not in entry.content
+    assert "transcript_warning" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_pipeline_clears_transcript_when_retry_is_garbage_too(database, capture_paths):
+    """A second hallucination must empty the transcript without failing the video."""
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    router = FakeRouter(
+        audio_texts=["so Thank you. so Thank you. Thank you…", "Thank you. Thank you. Thank you."]
+    )
+    result = await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=FakeDownloader()
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    metadata = entry.metadata_json
+    assert len(router.audio_kwargs) == 2
+    assert metadata["transcript"] == ""
+    assert metadata["transcript_status"] == "hallucination"
+    assert metadata["transcript_warning"]
+    assert "Thank you" not in entry.content
+    assert result["enrichment_status"] == "done"  # soft warning, no crash
+    assert list(capture_paths[0].iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_russian_retry_does_not_break_the_card(database, capture_paths):
+    from app.ai import AIProviderError
+
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    router = FakeRouter(
+        audio_texts=[
+            "so Thank you. so Thank you. Thank you…",
+            AIProviderError("groq", "groq returned HTTP 500", status_code=500, retryable=False),
+        ]
+    )
+    result = await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=FakeDownloader()
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.metadata_json["transcript"] == ""
+    assert entry.metadata_json["transcript_status"] == "hallucination"
+    assert entry.metadata_json["enrichment_errors"]["audio_retry"]["type"] == "AIProviderError"
+    assert result["enrichment_status"] == "partial"
+    assert entry.url == VIDEO_URL
+
+
+# ---------------------------------------------------------------------------
+# Clean SUMMARY_PROMPT: no service meta tags, honest text when nothing is known.
+# ---------------------------------------------------------------------------
+def test_service_meta_tags_never_reach_the_card():
+    from app.services.video import SUMMARY_PROMPT, _tags, is_service_tag
+
+    assert "нет слайдов" in SUMMARY_PROMPT
+    assert "нет комментариев" in SUMMARY_PROMPT
+    assert "Речь и текст на видео не распознаны" in SUMMARY_PROMPT
+    tags = _tags(
+        ["Thank you", "#повтор", "нет слайдов", "нет комментариев", "транскрибация",
+         "ASR", "whisper", "лайфхак", "лайфхак", "  #учёба  "]
+    )
+    assert tags == ["лайфхак", "учёба"]
+    for tag in ("Thank you", "повтор", "Нет слайдов", "нет комментариев", "транскрибация"):
+        assert is_service_tag(tag) is True, tag
+    for tag in ("лайфхак", "тренировки", "готовка"):
+        assert is_service_tag(tag) is False, tag
+
+
+@pytest.mark.asyncio
+async def test_summary_prompt_is_clean_and_summary_removes_meta_tags(database, capture_paths):
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    router = FakeRouter(
+        summary={
+            "description": "Короткое описание",
+            "summary": "Главная мысль видео",
+            "tags": ["#Thank you", "повтор", "нет слайдов", "нет комментариев", "учёба"],
+        }
+    )
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=FakeDownloader()
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.metadata_json["tags"] == ["учёба"]
+    prompt = next(call[1] for call in router.calls if call[0] == "text")
+    assert "Запрещены служебные пометки" in prompt
+    assert "нет слайдов" in prompt
+    assert "spoken words" in prompt
