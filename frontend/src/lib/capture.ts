@@ -88,6 +88,15 @@ export function validateUploadFile(
   return null
 }
 
+/** Human-readable toast for the capture that was just created. */
+export function captureSuccessMessage(source: string): string {
+  if (source === 'video') return 'Видео отправлено на обработку'
+  if (source === 'link') return 'Ссылка сохранена'
+  if (source === 'photo') return 'Фото отправлено на обработку'
+  if (source === 'voice') return 'Голос отправлен на транскрипцию'
+  return 'Запись отправлена на обработку'
+}
+
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 КБ'
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} КБ`

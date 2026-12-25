@@ -31,6 +31,8 @@ export interface TaskCreateInput {
   description?: string | null
   due_at?: string | null
   due_source?: DueSource | null
+  /** Let the backend detect a deadline from the title and use it (source "ai"). */
+  auto_parse_due?: boolean
 }
 
 export interface TaskUpdateInput {
@@ -169,7 +171,8 @@ export interface CaptureOut {
 }
 
 export interface CaptureCreateInput {
-  source: 'text' | 'link' | 'video'
+  /** "auto" lets the backend detect video / link / text from the payload. */
+  source: 'auto' | 'text' | 'link' | 'video'
   text?: string | null
   url?: string | null
   title?: string | null

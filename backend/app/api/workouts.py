@@ -7,8 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import Principal, get_app_settings, get_session, require_owner_tg
-from app.api.today import get_ai_router
+from app.api.deps import Principal, get_ai_router, get_app_settings, get_session, require_owner_tg
 from app.core.config import Settings
 from app.db.models import MovementPattern, MuscleGroup, WeightMode
 from app.services.workouts import (

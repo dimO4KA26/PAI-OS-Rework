@@ -17,6 +17,7 @@ from app.core.net import SSRFError, async_validate_external_url
 from app.core.time import utc_now
 from app.db.models import Capture
 from app.db.repositories import CaptureRepository
+from app.services.text_urls import extract_urls
 from app.services.uploads import (
     MAX_UPLOAD_BYTES,
     UploadError,
@@ -27,7 +28,7 @@ from app.services.video_platforms import is_supported_video_url
 
 router = APIRouter(prefix="/api/v1/captures", tags=["captures"])
 
-CaptureSource = Literal["text", "link", "video"]
+CaptureSource = Literal["auto", "text", "link", "video"]
 
 
 class CaptureIn(BaseModel):
@@ -76,6 +77,68 @@ async def _safe_url(url: str | None) -> str:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "URL is not allowed") from exc
 
 
+async def _explicit_source(payload: CaptureIn, text: str) -> tuple[str, dict]:
+    """Route a capture with an explicit source ("text"/"link"/"video")."""
+    data: dict = {}
+    if payload.source == "text":
+        if not text:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "text is required")
+        data["text"] = text
+        return "text", data
+    safe_url = await _safe_url(payload.url)
+    if payload.source == "video" and not is_supported_video_url(safe_url):
+        # Same whitelist the Telegram bot uses; generic links stay
+        # available as source="link" but never enter the video pipeline.
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Unsupported video platform",
+        )
+    data["url"] = safe_url
+    if text:
+        data["text"] = text
+    return payload.source, data
+
+
+async def _auto_source(payload: CaptureIn, text: str) -> tuple[str, dict]:
+    """Route an "auto" capture by what the text actually contains.
+
+    A video platform URL always lands in the video pipeline, another valid
+    URL becomes a plain link, and anything else is plain text (handled by
+    the existing async classifier).
+    """
+    urls = extract_urls(text)
+    # A video-platform URL always lands in the video pipeline.
+    video_url = next((url for url in urls if is_supported_video_url(url)), None)
+    if video_url is not None:
+        safe_url = await _safe_url(video_url)
+        if not is_supported_video_url(safe_url):
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "Unsupported video platform",
+            )
+        data = {"url": safe_url}
+        if text:
+            data["text"] = text
+        return "video", data
+    # Any other URL in the text wins over an explicit url parameter.
+    if urls:
+        safe_url = await _safe_url(urls[0])
+        data = {"url": safe_url}
+        if text:
+            data["text"] = text
+        return "link", data
+    # No URL in the text: fall back to an explicit url parameter.
+    if payload.url and payload.url.strip():
+        safe_url = await _safe_url(payload.url)
+        data = {"url": safe_url}
+        if text:
+            data["text"] = text
+        return "link", data
+    if not text:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "text is required")
+    return "text", {"text": text}
+
+
 @router.post("", response_model=CaptureOut, status_code=status.HTTP_201_CREATED)
 @router.post(
     "/",
@@ -88,27 +151,14 @@ async def create_capture(
     principal: Principal = Depends(require_owner_or_device),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    data: dict = {}
     text = (payload.text or "").strip()
-    if payload.source == "text":
-        if not text:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "text is required")
-        data["text"] = text
+    if payload.source == "auto":
+        routed_source, data = await _auto_source(payload, text)
     else:
-        safe_url = await _safe_url(payload.url)
-        if payload.source == "video" and not is_supported_video_url(safe_url):
-            # Same whitelist the Telegram bot uses; generic links stay
-            # available as source="link" but never enter the video pipeline.
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                "Unsupported video platform",
-            )
-        data["url"] = safe_url
-        if text:
-            data["text"] = text
+        routed_source, data = await _explicit_source(payload, text)
     if payload.title:
         data["title"] = payload.title.strip()
-    capture = await CaptureRepository(session).create(principal.user_id, payload.source, data)
+    capture = await CaptureRepository(session).create(principal.user_id, routed_source, data)
     return _out(capture)
 
 

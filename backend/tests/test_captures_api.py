@@ -258,3 +258,81 @@ async def test_device_token_can_post_captures(database):
                 headers={"Authorization": "Bearer wrong"},
             )
         ).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_auto_capture_routes_video_link_and_text(database, sign_init_data, monkeypatch):
+    public_dns(monkeypatch)
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    async with client_for(app) as client:
+        video = await client.post(
+            "/api/v1/captures",
+            json={"source": "auto", "text": "посмотреть https://www.youtube.com/watch?v=abc123"},
+            headers=headers,
+        )
+        assert video.status_code == 201, video.text
+        assert video.json()["source"] == "video"
+
+        link = await client.post(
+            "/api/v1/captures",
+            json={"source": "auto", "text": "прочти https://example.com/article"},
+            headers=headers,
+        )
+        assert link.status_code == 201, link.text
+        assert link.json()["source"] == "link"
+
+        plain = await client.post(
+            "/api/v1/captures",
+            json={"source": "auto", "text": "купить хлеб"},
+            headers=headers,
+        )
+        assert plain.status_code == 201, plain.text
+        assert plain.json()["source"] == "text"
+
+    async with session_scope(database) as session:
+        video_capture = await CaptureRepository(session).get(video.json()["id"])
+        assert video_capture.payload["url"] == "https://www.youtube.com/watch?v=abc123"
+        assert video_capture.payload["text"] == "посмотреть https://www.youtube.com/watch?v=abc123"
+        link_capture = await CaptureRepository(session).get(link.json()["id"])
+        assert link_capture.payload["url"] == "https://example.com/article"
+        assert link_capture.payload["text"] == "прочти https://example.com/article"
+        text_capture = await CaptureRepository(session).get(plain.json()["id"])
+        assert text_capture.payload["text"] == "купить хлеб"
+
+
+@pytest.mark.asyncio
+async def test_auto_capture_rejects_unsafe_url(database, sign_init_data):
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    async with client_for(app) as client:
+        for text in ("http://127.0.0.1:8000/admin", "посмотри http://169.254.169.254/latest/meta-data/"):
+            response = await client.post(
+                "/api/v1/captures",
+                json={"source": "auto", "text": text},
+                headers=headers,
+            )
+            assert response.status_code in (400, 422), (text, response.text)
+
+
+@pytest.mark.asyncio
+async def test_auto_capture_empty_text_requires_text_or_url(
+    database, sign_init_data, monkeypatch
+):
+    public_dns(monkeypatch)
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    async with client_for(app) as client:
+        empty = await client.post(
+            "/api/v1/captures", json={"source": "auto", "text": "   "}, headers=headers
+        )
+        assert empty.status_code == 422
+
+        fallback = await client.post(
+            "/api/v1/captures",
+            json={"source": "auto", "url": "https://example.com/article"},
+            headers=headers,
+        )
+        # URL-only auto payload is treated like the link route.
+        assert fallback.status_code == 201
+        assert fallback.json()["source"] == "link"

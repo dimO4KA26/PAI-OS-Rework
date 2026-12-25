@@ -10,7 +10,14 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai import AIConfigurationError, AIResponse, AIRole, AIRouter, ImageInput
+from app.ai import (
+    AIConfigurationError,
+    AIProviderError,
+    AIResponse,
+    AIRole,
+    AIRouter,
+    ImageInput,
+)
 from app.core.logging import mask_secrets
 from app.core.net import async_validate_external_url
 from app.core.paths import async_validate_capture_path
@@ -199,6 +206,28 @@ def _due_at(value: object) -> datetime | None:
     try:
         return to_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
     except ValueError:
+        return None
+
+async def parse_due_at_from_text(
+    router: "AIRouter | None", text: str
+) -> datetime | None:
+    """Best-effort AI parse of a deadline from free-form text.
+
+    Reuses the exact classification prompt and parsing helpers the async
+    capture worker uses, so the tasks API and the workers never diverge.
+    Returns a UTC-aware datetime when the text clearly contains a deadline,
+    otherwise None. Never raises on AI/config problems: callers simply
+    store the task without a deadline.
+    """
+    cleaned = (text or "").strip()
+    if router is None or not cleaned:
+        return None
+    try:
+        response = await router.text(_classification_request(cleaned))
+        classification = _classification(response.text)
+        return _due_at(classification.get("due_at"))
+    except (AIConfigurationError, AIProviderError) as exc:
+        logger.warning("Task due-date parse unavailable: %s", mask_secrets(str(exc)))
         return None
 
 

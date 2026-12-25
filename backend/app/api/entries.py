@@ -8,8 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai import AIRouter
-from app.api.deps import Principal, get_app_settings, get_session, require_owner_tg
-from app.api.today import get_ai_router
+from app.api.deps import Principal, get_ai_router, get_app_settings, get_session, require_owner_tg
 from app.core.config import Settings
 from app.db.models import Entry
 from app.services.entries import (

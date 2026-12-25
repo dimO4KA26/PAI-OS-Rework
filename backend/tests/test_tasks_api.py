@@ -363,3 +363,138 @@ async def test_classification_prompt_and_ai_due_source(database):
         assert task.due_source == "ai"
         assert task.due_at == datetime(2026, 12, 25, 7, 0, tzinfo=UTC)
     assert "Europe/Chisinau" in router.prompts[0]
+
+
+class AutoDueRouter:
+    """Fake text router returning a classification-shaped JSON payload."""
+
+    def __init__(self, payload, *, unavailable=False):
+        self.payload = payload
+        self.unavailable = unavailable
+        self.prompts = []
+
+    async def text(self, prompt, **kwargs):
+        from app.ai import AIConfigurationError
+
+        if self.unavailable:
+            raise AIConfigurationError("No AI provider configured")
+        self.prompts.append(prompt)
+        return AIResponse(json.dumps(self.payload), "gemini-test", "text-test", AIRole.text)
+
+
+async def reminders_for_task(database, task_id):
+    async with session_scope(database) as session:
+        rows = await session.scalars(
+            select(Reminder).where(Reminder.task_id == task_id)
+        )
+        return list(rows.all())
+
+
+@pytest.mark.asyncio
+async def test_create_task_auto_parse_due_sets_ai_source_and_reminder(
+    database, sign_init_data
+):
+    app = make_app(database)
+    router = AutoDueRouter(
+        {
+            "kind": "task",
+            "title": "Позвонить маме",
+            "summary": "",
+            "due_at": "2026-12-25T09:00:00+02:00",
+            "due_source": "ai",
+        }
+    )
+    app.state.ai_router = router
+    headers = owner_headers(sign_init_data)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/tasks",
+            json={"title": "позвонить маме через минуту", "auto_parse_due": True},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created["due_at"] is not None
+        assert created["due_source"] == "ai"
+        assert created["due_at"] == "2026-12-25T07:00:00Z"
+    reminders = await reminders_for_task(database, created["id"])
+    assert len(reminders) == 1
+    assert reminders[0].status == "pending"
+    assert router.prompts, "AI was consulted for the deadline"
+
+
+@pytest.mark.asyncio
+async def test_create_task_explicit_due_wins_over_auto_parse(database, sign_init_data):
+    app = make_app(database)
+
+    class ExplodingRouter:
+        async def text(self, prompt, **kwargs):
+            raise RuntimeError("AI must not be consulted for an explicit deadline")
+
+    app.state.ai_router = ExplodingRouter()
+    headers = owner_headers(sign_init_data)
+    explicit = "2026-12-26T10:00:00+02:00"
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/tasks",
+            json={"title": "позвонить маме", "due_at": explicit, "auto_parse_due": True},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created["due_at"] == "2026-12-26T08:00:00Z"
+        assert created["due_source"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_create_task_auto_parse_ai_unavailable_saves_without_due(
+    database, sign_init_data
+):
+    app = make_app(database)
+    app.state.ai_router = AutoDueRouter({}, unavailable=True)
+    headers = owner_headers(sign_init_data)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/tasks",
+            json={"title": "позвонить маме через минуту", "auto_parse_due": True},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created["due_at"] is None
+        assert created["due_source"] == "manual"
+    assert await reminders_for_task(database, created["id"]) == []
+
+
+@pytest.mark.asyncio
+async def test_create_task_auto_parse_without_date_in_text_saves_without_due(
+    database, sign_init_data
+):
+    app = make_app(database)
+    app.state.ai_router = AutoDueRouter(
+        {"kind": "task", "title": "почитать", "summary": "", "due_at": None, "due_source": None}
+    )
+    headers = owner_headers(sign_init_data)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/tasks",
+            json={"title": "почитать позже", "auto_parse_due": True},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created["due_at"] is None
+        assert created["due_source"] == "manual"
+    assert await reminders_for_task(database, created["id"]) == []
+
+
+def test_parse_due_at_from_text_handles_empty_input():
+    import asyncio
+
+    from app.services.captures import parse_due_at_from_text
+
+    assert asyncio.run(parse_due_at_from_text(None, "  ")) is None
