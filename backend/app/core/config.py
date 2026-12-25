@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     timezone: str = "Europe/Chisinau"
     public_base_url: str | None = None
+    cors_origins: str | None = None
     database_url: str = "sqlite+aiosqlite:///./data/pai-os.db"
     backup_dir: str = "./data/backups"
 
