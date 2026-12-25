@@ -38,7 +38,7 @@ class ScreenTimeReportIn(BaseModel):
     collected_at: datetime
     date: date_type | None = None
     total_screen_time_seconds: int = Field(ge=0)
-    apps: list[AppDurationIn] = Field(default_factory=list)
+    apps: list[AppDurationIn] = Field(default_factory=list, max_length=200)
     platform: str | None = Field(default=None, max_length=32)
 
 
