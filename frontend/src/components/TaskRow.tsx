@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import { Check, MoreVertical } from 'lucide-react'
 import type { TaskOut } from '../api/types'
@@ -17,6 +17,8 @@ interface TaskRowProps {
 
 const LONG_PRESS_MS = 450
 const MOVE_CANCEL_PX = 10
+const FLASH_DURATION_MS = 460
+const CLICK_FLASH_SUPPRESS_MS = 2000
 
 /**
  * Interactive task row:
@@ -34,31 +36,68 @@ export function TaskRow({
   const shouldReduceMotion = useReducedMotion()
   const [flashing, setFlashing] = useState(false)
   const prevStatusRef = useRef(task.status)
+  const prevTaskIdRef = useRef(task.id)
 
   const timerRef = useRef<number | null>(null)
+  const flashTimerRef = useRef<number | null>(null)
+  const flashedOnClickAtRef = useRef<number>(0)
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null)
   const longPressFiredRef = useRef(false)
 
-  // Trigger ~0.45s soft emerald flash when a task transitions to done (ref Strong 1502040981)
-  useEffect(() => {
-    if (prevStatusRef.current !== 'done' && task.status === 'done') {
-      setFlashing(true)
-      const t = window.setTimeout(() => setFlashing(false), 460)
-      prevStatusRef.current = task.status
-      return () => window.clearTimeout(t)
+  const clearFlashTimer = useCallback(() => {
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current)
+      flashTimerRef.current = null
     }
-    prevStatusRef.current = task.status
-  }, [task.status])
+  }, [])
 
-  const clearLongPressTimer = () => {
+  const triggerFlash = useCallback(() => {
+    clearFlashTimer()
+    setFlashing(true)
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashing(false)
+      flashTimerRef.current = null
+    }, FLASH_DURATION_MS)
+  }, [clearFlashTimer])
+
+  const clearLongPressTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
       timerRef.current = null
     }
     pointerStartRef.current = null
-  }
+  }, [])
 
-  useEffect(() => clearLongPressTimer, [])
+  // Trigger ~0.45s soft emerald flash when a task transitions to done (ref Strong 1502040981),
+  // unless this completion was already flashed immediately on click in handleToggle.
+  useEffect(() => {
+    if (prevTaskIdRef.current !== task.id) {
+      prevTaskIdRef.current = task.id
+      prevStatusRef.current = task.status
+      flashedOnClickAtRef.current = 0
+      clearFlashTimer()
+      setFlashing(false)
+      return
+    }
+
+    if (prevStatusRef.current !== 'done' && task.status === 'done') {
+      const flashedRecentlyOnClick =
+        flashedOnClickAtRef.current > 0 &&
+        Date.now() - flashedOnClickAtRef.current <= CLICK_FLASH_SUPPRESS_MS
+      if (!flashedRecentlyOnClick) {
+        triggerFlash()
+      }
+      flashedOnClickAtRef.current = 0
+    }
+    prevStatusRef.current = task.status
+  }, [task.id, task.status, triggerFlash, clearFlashTimer])
+
+  useEffect(() => {
+    return () => {
+      clearLongPressTimer()
+      clearFlashTimer()
+    }
+  }, [clearLongPressTimer, clearFlashTimer])
 
   const handlePointerDown = (e: React.PointerEvent) => {
     if (disabled) return
@@ -91,8 +130,8 @@ export function TaskRow({
     }
     if (disabled) return
     if (task.status !== 'done') {
-      setFlashing(true)
-      window.setTimeout(() => setFlashing(false), 460)
+      flashedOnClickAtRef.current = Date.now()
+      triggerFlash()
       triggerHaptic('success')
     } else {
       triggerHaptic('light')

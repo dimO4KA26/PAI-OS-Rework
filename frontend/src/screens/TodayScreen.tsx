@@ -101,6 +101,15 @@ export function TodayScreen({ onGoToPlan }: TodayScreenProps) {
     [effectiveHabits],
   )
 
+  const clearOptimisticHabit = (habitId: number) => {
+    setOptimisticHabits((prev) => {
+      if (!(habitId in prev)) return prev
+      const next = { ...prev }
+      delete next[habitId]
+      return next
+    })
+  }
+
   const handleHabitTap = async (habit: HabitTodayOut) => {
     const currentDone =
       optimisticHabits[habit.id] !== undefined ? optimisticHabits[habit.id] : habit.done_today
@@ -111,12 +120,13 @@ export function TodayScreen({ onGoToPlan }: TodayScreenProps) {
     try {
       await toggleHabitMutation.mutateAsync({ habitId: habit.id, date: summary?.date })
     } catch (err) {
-      setOptimisticHabits((prev) => ({ ...prev, [habit.id]: currentDone }))
       triggerHaptic('error')
       showToast({
         message: getReadableErrorMessage(err),
         variant: 'error',
       })
+    } finally {
+      clearOptimisticHabit(habit.id)
     }
   }
 

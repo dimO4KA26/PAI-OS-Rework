@@ -77,8 +77,8 @@ export function useToggleHabitMutation() {
   return useMutation({
     mutationFn: ({ habitId, date }: { habitId: number; date?: string }) =>
       api.toggleHabitCheckin(habitId, date),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.today })
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.today })
     },
   })
 }
