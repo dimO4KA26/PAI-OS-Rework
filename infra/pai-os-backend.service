@@ -1,0 +1,32 @@
+[Unit]
+Description=Personal AI OS backend (FastAPI + capture/video workers)
+After=network.target pai-os-egress.service
+Wants=pai-os-egress.service
+
+[Service]
+Type=simple
+User=pai
+Group=pai
+WorkingDirectory=/opt/pai-os/backend
+EnvironmentFile=/etc/pai-os/backend.env
+Environment=APP_ENV=production
+Environment=DATABASE_URL=sqlite+aiosqlite:////opt/pai-os/data/pai-os.db
+Environment=BACKUP_DIR=/opt/pai-os/backups
+Environment=VIDEO_TEMP_DIR=/opt/pai-os/data/tmp/video
+# Без --reload, один воркер, доверяем X-Forwarded-* только от локального Caddy.
+ExecStart=/opt/pai-os/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
+Restart=always
+RestartSec=3
+TimeoutStartSec=30
+# 1 ГБ RAM: жёсткий лимит памяти и защита файловой системы.
+MemoryHigh=384M
+MemoryMax=512M
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/pai-os/data /opt/pai-os/backups /var/log/pai-os
+
+[Install]
+WantedBy=multi-user.target
