@@ -1,14 +1,23 @@
 import { apiClient } from './client'
 import type {
+  BaseCategory,
+  CaptureCreateInput,
+  CaptureOut,
+  EntryOut,
+  HabitCalendarOut,
   HabitCheckinOut,
+  HabitNoteOut,
+  HabitOut,
   HealthResponse,
   ScreenTimeCombinedOut,
+  ScreenTimeDailyOut,
   TaskCreateInput,
   TaskOut,
   TaskRescheduleInput,
   TaskTab,
   TaskUpdateInput,
   TodaySummaryOut,
+  WorkoutSessionOut,
 } from './types'
 
 const HEALTH_ORIGIN = (() => {
@@ -18,6 +27,17 @@ const HEALTH_ORIGIN = (() => {
   }
   return ''
 })()
+
+function queryString(values: Record<string, string | number | null | undefined>): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== null && value !== undefined && value !== '') {
+      params.set(key, String(value))
+    }
+  }
+  const result = params.toString()
+  return result ? `?${result}` : ''
+}
 
 /**
  * Calls ONLY real backend endpoints defined in backend/app/api/.
@@ -42,6 +62,16 @@ export const api = {
   getScreenTimeCombined(date?: string, signal?: AbortSignal): Promise<ScreenTimeCombinedOut> {
     const query = date ? `?date=${encodeURIComponent(date)}` : ''
     return apiClient.get<ScreenTimeCombinedOut>(`/screen-time/reports/combined${query}`, { signal })
+  },
+
+  // GET /api/v1/screen-time/reports/daily?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
+  getScreenTimeDaily(
+    startDate: string,
+    endDate: string,
+    signal?: AbortSignal,
+  ): Promise<ScreenTimeDailyOut> {
+    const query = queryString({ start_date: startDate, end_date: endDate })
+    return apiClient.get<ScreenTimeDailyOut>(`/screen-time/reports/daily${query}`, { signal })
   },
 
   // GET /api/v1/tasks?tab=active|someday|done|overdue
@@ -77,6 +107,55 @@ export const api = {
   // DELETE /api/v1/tasks/:task_id
   deleteTask(taskId: number): Promise<void> {
     return apiClient.delete<void>(`/tasks/${taskId}`)
+  },
+
+  // GET /api/v1/entries?category=recent|video|movie|product&q=...
+  listEntries(
+    category: BaseCategory = 'recent',
+    q = '',
+    signal?: AbortSignal,
+  ): Promise<EntryOut[]> {
+    const query = queryString({ category, q: q.trim(), limit: 100 })
+    return apiClient.get<EntryOut[]>(`/entries${query}`, { signal })
+  },
+
+  // POST /api/v1/captures
+  createCapture(payload: CaptureCreateInput): Promise<CaptureOut> {
+    return apiClient.post<CaptureOut>('/captures', payload)
+  },
+
+  // POST /api/v1/captures/upload (multipart/form-data)
+  uploadCapture(
+    kind: 'photo' | 'voice',
+    file: File,
+    caption = '',
+  ): Promise<CaptureOut> {
+    const form = new FormData()
+    form.append('kind', kind)
+    form.append('file', file)
+    if (caption.trim()) form.append('caption', caption.trim())
+    return apiClient.post<CaptureOut>('/captures/upload', form)
+  },
+
+  // GET /api/v1/workouts/sessions
+  listWorkoutSessions(signal?: AbortSignal): Promise<WorkoutSessionOut[]> {
+    return apiClient.get<WorkoutSessionOut[]>('/workouts/sessions', { signal })
+  },
+
+  // GET /api/v1/habits
+  listHabits(signal?: AbortSignal): Promise<HabitOut[]> {
+    return apiClient.get<HabitOut[]>('/habits', { signal })
+  },
+
+  // GET /api/v1/habits/calendar?month=YYYY-MM
+  getHabitCalendar(month?: string, signal?: AbortSignal): Promise<HabitCalendarOut> {
+    const query = queryString({ month })
+    return apiClient.get<HabitCalendarOut>(`/habits/calendar${query}`, { signal })
+  },
+
+  // GET /api/v1/habits/:habit_id/notes
+  listHabitNotes(habitId: number, signal?: AbortSignal): Promise<HabitNoteOut[]> {
+    return apiClient.get<HabitNoteOut[]>(`/habits/${habitId}/notes`, { signal })
   },
 
   // POST /api/v1/habits/:habit_id/checkin

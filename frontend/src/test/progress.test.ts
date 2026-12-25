@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   calculateDayProgress,
   calculateHabitProgress,
+  calculateHabitStreak,
   formatDoneOfTasksRu,
+  getLatestWorkout,
+  mapHeatmapDays,
   pluralizeTasksRu,
 } from '../lib/progress'
+import type { HabitCalendarDay, WorkoutSessionOut } from '../api/types'
 
 describe('calculateDayProgress', () => {
   it('returns zero when there are no tasks', () => {
@@ -79,5 +83,47 @@ describe('Russian task count formatting', () => {
     expect(formatDoneOfTasksRu(1, 1)).toBe('1 из 1 задача')
     expect(formatDoneOfTasksRu(2, 3)).toBe('2 из 3 задачи')
     expect(formatDoneOfTasksRu(0, 5)).toBe('0 из 5 задач')
+  })
+})
+
+describe('habit calendar helpers', () => {
+  const day = (date: string, completed: number, total = 2): HabitCalendarDay => ({
+    date,
+    completed,
+    total,
+    percent: total ? Math.round((completed / total) * 100) : 0,
+  })
+
+  it('counts a current streak and keeps yesterday when today is not done', () => {
+    const days = [
+      day('2026-12-22', 0),
+      day('2026-12-23', 2),
+      day('2026-12-24', 2),
+      day('2026-12-25', 1),
+    ]
+    expect(calculateHabitStreak(days, '2026-12-25')).toEqual({ days: 2, truncated: false })
+    expect(calculateHabitStreak(days, '2026-12-26')).toEqual({ days: 0, truncated: false })
+  })
+
+  it('marks a streak that reaches the beginning of loaded history', () => {
+    const days = [day('2026-12-24', 2), day('2026-12-25', 2)]
+    expect(calculateHabitStreak(days, '2026-12-25')).toEqual({ days: 2, truncated: true })
+  })
+
+  it('maps 14 real days and leaves missing days empty', () => {
+    const cells = mapHeatmapDays([day('2026-12-25', 2)], '2026-12-25')
+    expect(cells).toHaveLength(14)
+    expect(cells[13]).toMatchObject({ date: '2026-12-25', hasData: true, percent: 100 })
+    expect(cells[12]).toMatchObject({ date: '2026-12-24', hasData: false, percent: null })
+  })
+
+  it('selects the latest real workout by date and id', () => {
+    const sessions = [
+      { id: 1, date: '2026-12-20' },
+      { id: 3, date: '2026-12-25' },
+      { id: 2, date: '2026-12-25' },
+    ] as WorkoutSessionOut[]
+    expect(getLatestWorkout(sessions)?.id).toBe(3)
+    expect(getLatestWorkout([])).toBeNull()
   })
 })

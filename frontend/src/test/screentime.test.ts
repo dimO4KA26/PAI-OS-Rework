@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
   aggregateScreenTimeCategories,
+  buildSmoothLinePath,
+  buildWeeklyScreenTimePoints,
+  calculateScrubPoints,
   computeRingArcs,
   describeArcPath,
   extractDeviceSplit,
   formatDurationRu,
+  nearestPointIndex,
   polarToCartesian,
 } from '../lib/screentime'
+import type { ScreenTimeDailyDay } from '../api/types'
 
 describe('formatDurationRu', () => {
   it('formats seconds, minutes, and hours cleanly', () => {
@@ -134,5 +139,51 @@ describe('extractDeviceSplit', () => {
       hasPc: true,
       hasIphone: true,
     })
+  })
+})
+
+describe('weekly scrub chart helpers', () => {
+  const day = (date: string, total_seconds: number): ScreenTimeDailyDay => ({
+    date,
+    total_seconds,
+    reports_count: 1,
+    devices: [],
+  })
+
+  it('keeps missing API days as null instead of inventing zeroes', () => {
+    const points = buildWeeklyScreenTimePoints(
+      [day('2026-12-20', 600), day('2026-12-22', 0)],
+      '2026-12-19',
+    )
+    expect(points).toHaveLength(7)
+    expect(points[1]).toMatchObject({ date: '2026-12-20', totalSeconds: 600, hasData: true })
+    expect(points[2].totalSeconds).toBeNull()
+    expect(points[3]).toMatchObject({ totalSeconds: 0, hasData: true })
+  })
+
+  it('calculates chart coordinates and nearest pointer index', () => {
+    const points = buildWeeklyScreenTimePoints(
+      [day('2026-12-19', 600), day('2026-12-21', 1200)],
+      '2026-12-19',
+    )
+    const coordinates = calculateScrubPoints(points, 320, 160)
+    expect(coordinates[0].x).toBe(16)
+    expect(coordinates[6].x).toBe(304)
+    expect(coordinates[1].y).toBeNull()
+    expect(coordinates[2].y).toBe(16)
+    expect(nearestPointIndex(points, 0, 320)).toBe(0)
+    expect(nearestPointIndex(points, 160, 320)).toBe(3)
+    expect(nearestPointIndex(points, 999, 320)).toBe(6)
+    expect(nearestPointIndex([], 10, 320)).toBe(-1)
+  })
+
+  it('creates a smooth path without connecting across missing days', () => {
+    const points = buildWeeklyScreenTimePoints(
+      [day('2026-12-19', 600), day('2026-12-20', 900), day('2026-12-22', 300)],
+      '2026-12-19',
+    )
+    const path = buildSmoothLinePath(calculateScrubPoints(points, 320, 160))
+    expect(path).toContain(' C ')
+    expect(path.match(/M /g)).toHaveLength(2)
   })
 })
