@@ -10,9 +10,10 @@
 #   ::ffff:172.16.0.0/108, ::ffff:192.168.0.0/112).
 #
 # Два осознанных исключения (оба — до drop-правил):
-#   1) ct state established,related accept — ответные пакеты на уже
-#      установленные соединения. Без этого правила backend не смог бы
-#      отвечать Caddy/root на 127.0.0.1:8000, и сайт лёг бы.
+#   1) узкое правило ответа backend на входящие соединения Caddy/root к
+#      127.0.0.1:8000 (daddr 127.0.0.1, tcp sport 8000, ct state established,
+#      direction reply). Без него backend не смог бы отвечать, и сайт лёг бы.
+#      НЕ обобщаем на все established — иначе приватный egress снова откроется.
 #   2) DNS systemd-resolved (127.0.0.53 и ::1) — без него backend не сможет
 #      резолвить имена внешних API (Gemini, Groq, Telegram).
 #
@@ -20,8 +21,9 @@
 # проброс Caddy (root) -> 127.0.0.1:8000 продолжает работать.
 #
 # Использование:
-#   sudo bash egress-rules.sh            # применить правила
-#   sudo bash egress-rules.sh --verify   # проверить на сервере
+#   sudo bash egress-rules.sh             # применить правила
+#   sudo bash egress-rules.sh --verify    # проверить на сервере
+#   sudo bash egress-rules.sh --self-test # проверить структуру/порядок правил
 set -euo pipefail
 
 PAI_USER="${PAI_USER:-pai}"
@@ -31,19 +33,24 @@ MODE="${1:-apply}"
 log() { printf '[egress] %s\n' "$*"; }
 die() { printf '[egress] %s\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || die "Только root: sudo bash egress-rules.sh"
-command -v nft >/dev/null 2>&1 || die "nftables не найден: apt-get install -y nftables"
-id "$PAI_USER" >/dev/null 2>&1 || die "Пользователь $PAI_USER не найден"
-UID_NUM="$(id -u "$PAI_USER")"
+if [ "$MODE" = "--self-test" ]; then
+  # Структурный тест не требует root/nft и существования пользователя.
+  UID_NUM="$(id -u "$PAI_USER" 2>/dev/null || printf '0')"
+else
+  [ "$(id -u)" -eq 0 ] || die "Только root: sudo bash egress-rules.sh"
+  command -v nft >/dev/null 2>&1 || die "nftables не найден: apt-get install -y nftables"
+  id "$PAI_USER" >/dev/null 2>&1 || die "Пользователь $PAI_USER не найден"
+  UID_NUM="$(id -u "$PAI_USER")"
+fi
 
 rules() {
   cat <<EOF
 table inet pai_egress {
   chain output {
     type filter hook output priority 0; policy accept;
-    # Ответы на уже установленные соединения (backend -> Caddy/root на
-    # 127.0.0.1). Стоит ДО всех drop-правил, иначе цикл отбросит ответы.
-    meta skuid ${UID_NUM} ct state established,related accept
+    # Ответ backend на входящие соединения Caddy/root -> 127.0.0.1:8000.
+    # Узкое правило (только reply с порта 8000 на loopback), до drop-правил.
+    meta skuid ${UID_NUM} ip daddr 127.0.0.1 tcp sport 8000 ct state established ct direction reply accept
     # DNS systemd-resolved — иначе не резолвятся имена внешних API.
     meta skuid ${UID_NUM} udp dport 53 ip daddr 127.0.0.53 accept
     meta skuid ${UID_NUM} tcp dport 53 ip daddr 127.0.0.53 accept
@@ -82,6 +89,33 @@ apply_rules() {
   nft list table inet pai_egress
 }
 
+# Короткий тест структуры/порядка сгенерированных правил (без nft и root-прав).
+self_test() {
+  local text reply_line drop_line failures=0
+  text="$(rules)"
+  reply_line="$(grep -nF 'tcp sport 8000 ct state established ct direction reply accept' <<<"$text" | cut -d: -f1 | head -1)"
+  drop_line="$(grep -nF 'ip daddr 127.0.0.0/8 drop' <<<"$text" | cut -d: -f1 | head -1)"
+  if [ -n "$reply_line" ] && [ -n "$drop_line" ] && [ "$reply_line" -lt "$drop_line" ]; then
+    log "  ok: ответ backend (127.0.0.1:8000, reply) идёт до drop 127.0.0.0/8"
+  else
+    log "  ПЛОХО: нет узкого правила ответа или оно после drop (reply=$reply_line, drop=$drop_line)"
+    failures=$((failures + 1))
+  fi
+  if grep -qF "meta skuid ${UID_NUM} ct state established,related accept" <<<"$text"; then
+    log "  ПЛОХО: осталось слишком широкое правило established,related"
+    failures=$((failures + 1))
+  else
+    log "  ok: широккого правила established,related нет"
+  fi
+  if grep -qF "meta skuid ${UID_NUM} udp dport 53 ip daddr 127.0.0.53 accept" <<<"$text"; then
+    log "  ok: DNS-исключение (127.0.0.53) на месте"
+  else
+    log "  ПЛОХО: DNS-исключение пропало"
+    failures=$((failures + 1))
+  fi
+  exit "$failures"
+}
+
 verify_rules() {
   nft list table inet pai_egress
   echo
@@ -94,7 +128,7 @@ verify_rules() {
   elif [ "$root_rc" -eq 7 ]; then
     log "  warn: backend не запущен (connection refused) — проверьте после старта"
   else
-    log "  ПЛОХО: ответ от 127.0.0.1:8000 не дошёл (curl rc=$root_rc, код ${root_code:-—}) — возможно, сломано правило established"
+    log "  ПЛОХО: ответ от 127.0.0.1:8000 не дошёл (curl rc=$root_rc, код ${root_code:-—}) — возможно, сломано узкое правило ответа (daddr 127.0.0.1, sport 8000, reply)"
     status=1
   fi
 
@@ -137,5 +171,6 @@ verify_rules() {
 case "$MODE" in
   apply) apply_rules ;;
   --verify) verify_rules ;;
-  *) die "Неизвестный режим: $MODE (apply|--verify)" ;;
+  --self-test) self_test ;;
+  *) die "Неизвестный режим: $MODE (apply|--verify|--self-test)" ;;
 esac

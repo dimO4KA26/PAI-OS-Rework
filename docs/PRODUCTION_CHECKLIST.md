@@ -85,7 +85,8 @@ sudo bash /opt/pai-os/infra/egress-rules.sh --verify
 
 ```bash
 # 1) Входящий запрос от root/caddy на 127.0.0.1:8000 должен получить ответ.
-#    Правило `ct state established,related accept` пропускает ответы backend.
+#    Узкое правило ответа (daddr 127.0.0.1, tcp sport 8000, ct state
+#    established, direction reply) пропускает ответы backend.
 curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' \
   http://127.0.0.1:8000/api/health                                          # 200
 
