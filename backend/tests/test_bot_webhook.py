@@ -465,3 +465,35 @@ async def test_start_hides_mini_app_button_for_http_url(database):
     ) as client:
         assert (await post(client, make_update("/start"))).status_code == 200
     assert gateway.messages[0]["reply_markup"] is None
+
+
+@pytest.mark.asyncio
+async def test_device_revoke_command(database):
+    gateway = FakeGateway()
+    app = make_app(database, gateway)
+    async with session_scope(database) as session:
+        user = await UserRepository(session).get_or_create(OWNER_ID, is_owner=True)
+        repository = DeviceRepository(session)
+        device = await repository.register(user.id, "iPhone", "ios")
+        token = await repository.issue_token(device)
+        device_id = device.id
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Missing / malformed argument -> usage hint, nothing revoked.
+        assert (await post(client, make_update("/device_revoke"))).status_code == 200
+        assert "Использование" in gateway.messages[-1]["text"]
+        assert (await post(client, make_update("/device_revoke abc"))).status_code == 200
+        assert "Использование" in gateway.messages[-1]["text"]
+        # Unknown id -> clear "not found", nothing revoked.
+        assert (await post(client, make_update("/device_revoke 9999"))).status_code == 200
+        assert "не найдено" in gateway.messages[-1]["text"]
+        # Happy path: token revoked in DB, old token no longer resolves.
+        assert (
+            await post(client, make_update(f"/device_revoke {device_id}"))
+        ).status_code == 200
+        assert "отозван" in gateway.messages[-1]["text"]
+    async with session_scope(database) as session:
+        stored = await session.get(Device, device_id)
+        assert stored is not None and stored.revoked_at is not None
+        assert await DeviceRepository(session).get_by_token(token) is None

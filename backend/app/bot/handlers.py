@@ -108,6 +108,7 @@ async def cmd_help(message: Message, bot_app: "TelegramBotApp") -> None:
             f"{code('/today')} — задачи, привычки и Screen Time на сегодня",
             f"{code('/device_add <название> [platform]')} — добавить устройство и получить токен",
             f"{code('/devices')} — список устройств",
+            f"{code('/device_revoke <id>')} — отозвать токен устройства",
             f"{code('/review')} — еженедельный обзор",
             f"{code('/cancel')} — отменить запрос уточнения",
         ]
@@ -184,10 +185,48 @@ async def cmd_devices(message: Message, bot_app: "TelegramBotApp") -> None:
             else "никогда"
         )
         lines.append(
-            f"• {bold(device.name)} ({esc(device.platform or 'без платформы')}) — "
+            f"• #{device.id} {bold(device.name)} ({esc(device.platform or 'без платформы')}) — "
             f"{esc(status)}, последний вход: {esc(seen)}"
         )
     await _send(bot_app, message.chat.id, "\n".join(lines))
+
+
+async def cmd_device_revoke(message: Message, bot_app: "TelegramBotApp") -> None:
+    parts = (message.text or "").split()
+    device_id: int | None = None
+    if len(parts) == 2:
+        try:
+            parsed = int(parts[1])
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed > 0:
+            device_id = parsed
+    if device_id is None:
+        await _send(
+            bot_app, message.chat.id, f"Использование: {code('/device_revoke <id>')}"
+        )
+        return
+    # _owner_user resolves the single owner (non-owners never reach this
+    # handler thanks to OwnerOnlyMiddleware); revoke() additionally scopes
+    # the lookup by user_id, so foreign ids simply look "not found".
+    user = await _owner_user(bot_app, message)
+    async with session_scope(bot_app.session_factory) as session:
+        repository = DeviceRepository(session)
+        device = await repository.get(device_id, user.id)
+        if device is None:
+            await _send(bot_app, message.chat.id, "Устройство не найдено.")
+            return
+        device_name = device.name
+        revoked = await repository.revoke(device_id, user.id)
+    if not revoked:
+        await _send(bot_app, message.chat.id, "Устройство не найдено.")
+        return
+    await _send(
+        bot_app,
+        message.chat.id,
+        f"Токен устройства {bold(esc(device_name))} отозван: "
+        "запросы со старым токеном будут получать 401.",
+    )
 
 
 async def cmd_review(message: Message, bot_app: "TelegramBotApp") -> None:
@@ -356,6 +395,7 @@ def create_router() -> Router:
     router.message(Command("today"))(cmd_today)
     router.message(Command("device_add"))(cmd_device_add)
     router.message(Command("devices"))(cmd_devices)
+    router.message(Command("device_revoke"))(cmd_device_revoke)
     router.message(Command("review"))(cmd_review)
     router.message(Command("cancel"))(cmd_cancel)
     router.message(F.photo | F.voice | F.audio | F.text | F.caption)(handle_content)

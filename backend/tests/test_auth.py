@@ -116,3 +116,63 @@ async def test_two_devices_and_bearer_auth(database, sign_init_data):
         assert (
             await client.get("/test/device", headers={"Authorization": f"Bearer {tokens[0]}"})
         ).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_device_revoke_and_rotate_invalidate_old_token_immediately(
+    database, sign_init_data
+):
+    settings = Settings(telegram_bot_token="bot-token", owner_telegram_id=123)
+    app = create_app(settings, database)
+
+    @app.get("/test/device")
+    async def device_route(principal: Principal = Depends(require_device)):
+        return {"device_id": principal.device_id}
+
+    owner = {"X-Telegram-Init-Data": sign_init_data("bot-token", 123)}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        registered = await client.post(
+            "/api/v1/devices", json={"name": "iPhone", "platform": "ios"}, headers=owner
+        )
+        assert registered.status_code == 201
+        device_id = registered.json()["id"]
+        old_token = registered.json()["token"]
+        bearer_old = {"Authorization": f"Bearer {old_token}"}
+        assert (await client.get("/test/device", headers=bearer_old)).status_code == 200
+
+        # Rotate is owner-only, and unknown devices are a clean 404.
+        assert (await client.post(f"/api/v1/devices/{device_id}/rotate")).status_code == 401
+        assert (
+            await client.post("/api/v1/devices/9999/rotate", headers=owner)
+        ).status_code == 404
+        assert (await client.delete("/api/v1/devices/9999", headers=owner)).status_code == 404
+        assert (await client.delete(f"/api/v1/devices/{device_id}")).status_code == 401
+
+        rotated = await client.post(f"/api/v1/devices/{device_id}/rotate", headers=owner)
+        assert rotated.status_code == 200
+        body = rotated.json()
+        assert body["id"] == device_id and body["name"] == "iPhone"
+        new_token = body["token"]
+        assert new_token and new_token != old_token
+
+        # The old token dies immediately; the new one works.
+        assert (await client.get("/test/device", headers=bearer_old)).status_code == 401
+        bearer_new = {"Authorization": f"Bearer {new_token}"}
+        assert (await client.get("/test/device", headers=bearer_new)).status_code == 200
+
+        async with session_scope(database) as session:
+            device = await session.get(Device, device_id)
+            assert device is not None and device.revoked_at is None
+            assert device.token_hash == hashlib.sha256(new_token.encode()).hexdigest()
+            assert device.token_hash != new_token
+
+        # Revoke: 204, and the (rotated) token stops working at once.
+        deleted = await client.delete(f"/api/v1/devices/{device_id}", headers=owner)
+        assert deleted.status_code == 204
+        assert (await client.get("/test/device", headers=bearer_new)).status_code == 401
+
+        async with session_scope(database) as session:
+            device = await session.get(Device, device_id)
+            assert device is not None and device.revoked_at is not None
+            assert await DeviceRepository(session).get_by_token(new_token) is None
