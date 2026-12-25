@@ -239,6 +239,7 @@ class AIRouter:
         audio: bytes | None = None,
         audio_filename: str = "audio.ogg",
         audio_mime_type: str = "audio/ogg",
+        audio_language: str | None = None,
         images: list[ImageInput] | tuple[ImageInput, ...] | None = None,
     ) -> AIResponse:
         if isinstance(role, AIRequest):
@@ -253,6 +254,7 @@ class AIRouter:
                 audio=audio,
                 audio_filename=audio_filename,
                 audio_mime_type=audio_mime_type,
+                audio_language=audio_language,
                 images=tuple(images or ()),
             )
         normalized_images: list[ImageInput] = []
@@ -271,6 +273,7 @@ class AIRouter:
             audio=request.audio,
             audio_filename=request.audio_filename,
             audio_mime_type=request.audio_mime_type,
+            audio_language=request.audio_language,
             images=tuple(normalized_images),
         )
         role = request.role

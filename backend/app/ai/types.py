@@ -27,6 +27,8 @@ class AIRequest:
     audio: bytes | None = None
     audio_filename: str = "audio.ogg"
     audio_mime_type: str = "audio/ogg"
+    # Optional transcription language hint; ``None`` means auto-detect.
+    audio_language: str | None = None
     images: tuple[ImageInput, ...] = ()
 
     def __post_init__(self) -> None:
@@ -40,6 +42,9 @@ class AIResponse:
     model: str
     role: AIRole
     raw: dict | None = None
+    # Filled in from verbose JSON when the provider reports it.
+    language: str | None = None
+    duration: float | None = None
 
     @property
     def content(self) -> str:

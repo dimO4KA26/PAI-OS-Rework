@@ -108,18 +108,37 @@ class GroqProvider:
     async def generate(self, request: AIRequest, model: str) -> AIResponse:
         if request.role != AIRole.audio or not request.audio:
             raise AIConfigurationError("Groq Whisper requires audio bytes")
+        # temperature=0 removes sampling noise (a source of looping output) and
+        # verbose_json reports language/duration for diagnostics. Both fields
+        # are optional for the API, and plain {"text": ...} responses stay
+        # supported (see below).
+        form: dict[str, str] = {
+            "model": model,
+            "temperature": "0",
+            "response_format": "verbose_json",
+        }
+        if request.audio_language:
+            form["language"] = request.audio_language
         response = await self.client.post(
             f"{self.base_url}/audio/transcriptions",
             headers={"Authorization": f"Bearer {self.api_key}"},
-            data={"model": model},
+            data=form,
             files={"file": (request.audio_filename, request.audio, request.audio_mime_type)},
         )
         data = _json(response, self.name)
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             raise AIProviderError(self.name, "Groq returned no transcription")
+        language = data.get("language")
+        duration = data.get("duration")
         return AIResponse(
-            text=text.strip(), provider=self.name, model=model, role=request.role, raw=data
+            text=text.strip(),
+            provider=self.name,
+            model=model,
+            role=request.role,
+            raw=data,
+            language=language if isinstance(language, str) and language else None,
+            duration=float(duration) if isinstance(duration, int | float) else None,
         )
 
 
@@ -158,10 +177,15 @@ class OpenAICompatibleProvider:
         if request.role == AIRole.audio:
             if not request.audio:
                 raise AIConfigurationError("Audio fallback requires audio bytes")
+            # Fallback gateways are not guaranteed to understand verbose_json,
+            # so only the optional language hint is forwarded here.
+            form: dict[str, str] = {"model": model}
+            if request.audio_language:
+                form["language"] = request.audio_language
             response = await self.client.post(
                 self._endpoint("audio/transcriptions"),
                 headers=self._headers(),
-                data={"model": model},
+                data=form,
                 files={"file": (request.audio_filename, request.audio, request.audio_mime_type)},
             )
             data = _json(response, self.name)
