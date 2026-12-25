@@ -23,6 +23,7 @@ from app.services.uploads import (
     UploadTooLargeError,
     save_upload,
 )
+from app.services.video_platforms import is_supported_video_url
 
 router = APIRouter(prefix="/api/v1/captures", tags=["captures"])
 
@@ -94,7 +95,15 @@ async def create_capture(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "text is required")
         data["text"] = text
     else:
-        data["url"] = await _safe_url(payload.url)
+        safe_url = await _safe_url(payload.url)
+        if payload.source == "video" and not is_supported_video_url(safe_url):
+            # Same whitelist the Telegram bot uses; generic links stay
+            # available as source="link" but never enter the video pipeline.
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "Unsupported video platform",
+            )
+        data["url"] = safe_url
         if text:
             data["text"] = text
     if payload.title:

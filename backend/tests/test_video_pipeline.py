@@ -1,6 +1,7 @@
 """Video pipeline: cloud AI, best-effort comments, slides, flags and temp cleanup."""
 
 import json
+import socket
 from pathlib import Path
 
 import httpx
@@ -12,7 +13,17 @@ from app.db import Capture, session_scope
 from app.db.repositories import CaptureRepository, UserRepository
 from app.services.captures import VideoCaptureProcessor
 
-VIDEO_URL = "https://93.184.216.34/video.mp4"
+VIDEO_URL = "https://www.youtube.com/watch?v=abc123"
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Every hostname resolves to a public IP: tests never touch real DNS."""
+
+    def fake_getaddrinfo(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 SLIDE_URLS = ["https://93.184.216.34/slide1.jpg", "https://93.184.216.34/slide2.jpg"]
 INFO = {
     "title": "Полезный клип",
@@ -145,7 +156,7 @@ async def test_video_metadata_transcript_summary_and_cleanup(database, capture_p
     assert "spoken words" in entry.content
     metadata = entry.metadata_json
     assert metadata["tags"] == ["лайфхак", "учёба"]
-    assert metadata["platform"] is None
+    assert metadata["platform"] == "youtube"
     assert metadata["comments"][0]["text"] == "круто"
     assert metadata["frame_scan"] == "disabled"
     assert "download_video" not in downloader.calls
@@ -301,3 +312,187 @@ async def test_video_worker_reenrich_updates_existing_entry(database, capture_pa
 
         entries = list((await session.scalars(select(Entry))).all())
         assert len(entries) == 1
+
+
+# ---------------------------------------------------------------------------
+# Shared video platform whitelist + download size hard limits.
+# ---------------------------------------------------------------------------
+def test_video_platform_whitelist_is_shared_and_strict():
+    from app.bot.handlers import is_video_url
+    from app.core.net import SSRFError
+    from app.services.video import YtDlpDownloader, platform_for
+    from app.services.video_platforms import is_supported_video_url, video_platform_for_url
+
+    cases = {
+        "https://www.youtube.com/watch?v=x": "youtube",
+        "https://youtu.be/x": "youtube",
+        "https://music.youtube.com/watch?v=x": "youtube",
+        "https://www.youtube-nocookie.com/embed/x": "youtube",
+        "https://vt.tiktok.com/ZS123/": "tiktok",
+        "https://vm.tiktok.com/ZS123/": "tiktok",
+        "https://www.instagram.com/reel/x/": "instagram",
+        "https://vimeo.com/123": None,
+        "https://93.184.216.34/video.mp4": None,
+        "https://nottiktok.com/x": None,
+        "https://youtube.com.evil.example/x": None,
+        "https://notyoutu.be/x": None,
+        "not-a-url": None,
+    }
+    for url, platform in cases.items():
+        assert video_platform_for_url(url) == platform, url
+        assert platform_for(url) == platform, url
+        assert is_supported_video_url(url) == (platform is not None), url
+        assert is_video_url(url) == (platform is not None), url
+
+    # yt-dlp options: one video only, even for metadata extraction.
+    options = YtDlpDownloader()._opts(skip_download=True)
+    assert options["noplaylist"] is True
+
+    # Private/loopback targets are rejected before yt-dlp is even loaded.
+    downloader = YtDlpDownloader()
+    for method in (downloader.metadata, downloader.comments):
+        with pytest.raises(SSRFError):
+            method("http://127.0.0.1:8000/video")
+    with pytest.raises(SSRFError):
+        downloader.download_audio("http://169.254.169.254/video", Path("."))
+    # Public but non-whitelisted targets are rejected by the downloader's
+    # own platform gate (duplicated check), also before yt-dlp loads.
+    from app.services.video import VideoEnrichmentError, ensure_supported_video_platform
+
+    for method in (downloader.metadata, downloader.comments):
+        with pytest.raises(VideoEnrichmentError):
+            method("https://93.184.216.34/video")
+    with pytest.raises(VideoEnrichmentError):
+        downloader.download_audio("https://vimeo.com/123456", Path("."))
+    with pytest.raises(VideoEnrichmentError):
+        ensure_supported_video_platform("https://example.com/video")
+    assert ensure_supported_video_platform("https://vt.tiktok.com/ZS123/") == "tiktok"
+
+
+def test_size_limit_hook_aborts_oversized_downloads():
+    from app.services.video import MAX_AUDIO_BYTES, VideoEnrichmentError, _size_limit_hook
+
+    hook = _size_limit_hook(1000)
+    hook({"status": "downloading", "downloaded_bytes": 999, "total_bytes": 1000})
+    hook({"status": "downloading", "downloaded_bytes": 10, "total_bytes_estimate": 1000})
+    hook({"status": "finished", "downloaded_bytes": 5000})  # not downloading: ignored
+    hook({"status": "downloading"})  # unknown sizes: nothing to enforce yet
+    with pytest.raises(VideoEnrichmentError):
+        hook({"status": "downloading", "downloaded_bytes": 1001})
+    with pytest.raises(VideoEnrichmentError):
+        hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 1001})
+    with pytest.raises(VideoEnrichmentError):
+        hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes_estimate": 1001})
+    assert MAX_AUDIO_BYTES == 25 * 1024 * 1024
+
+
+def test_download_options_carry_size_caps(tmp_path, monkeypatch):
+    """_download passes max_filesize + progress hook sized per target kind."""
+    from app.services.video import MAX_AUDIO_BYTES, MAX_VIDEO_BYTES, YtDlpDownloader
+
+    captured: dict = {}
+
+    class FakeYDL:
+        def __init__(self, options):
+            captured.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            return {}
+
+    class FakeModule:
+        YoutubeDL = FakeYDL
+
+    downloader = YtDlpDownloader()
+    monkeypatch.setattr(downloader, "_load", lambda: FakeModule)
+    # Whitelisted URL (DNS stubbed by the module fixture) reaches yt-dlp.
+    assert downloader.download_audio(VIDEO_URL, tmp_path) is None
+    assert captured["max_filesize"] == MAX_AUDIO_BYTES
+    assert captured["noplaylist"] is True
+    assert captured["progress_hooks"]
+    captured.clear()
+    assert downloader.download_video(VIDEO_URL, tmp_path) is None
+    assert captured["max_filesize"] == MAX_VIDEO_BYTES
+    assert captured["progress_hooks"]
+    # Non-whitelisted public URL: rejected before YoutubeDL is constructed.
+    from app.services.video import VideoEnrichmentError
+
+    captured.clear()
+    with pytest.raises(VideoEnrichmentError):
+        downloader.download_video("https://vimeo.com/123456", tmp_path)
+    assert captured == {}
+
+
+# ---------------------------------------------------------------------------
+# Whitelist gate inside VideoPipeline itself (defense in depth for legacy
+# captures already queued in the DB before intake validation existed).
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_pipeline_rejects_unsupported_platform_before_downloader_and_tempdir(
+    capture_paths,
+):
+    from app.services.video import VideoEnrichmentError, VideoPipeline
+
+    for url in (
+        "https://93.184.216.34/video.mp4",  # public IP literal, not a platform
+        "https://vimeo.com/123456789",  # public host, unsupported platform
+        "https://youtube.com.evil.example/watch?v=abc",  # look-alike host
+    ):
+        downloader = FakeDownloader()
+        temp_root = capture_paths[0]
+        before = set(temp_root.iterdir())
+        pipeline = VideoPipeline(
+            FakeRouter(), downloader=downloader, temp_dir=temp_root
+        )
+        with pytest.raises(VideoEnrichmentError):
+            await pipeline.run(url)
+        assert downloader.calls == [], url  # yt-dlp adapter never touched
+        assert set(temp_root.iterdir()) == before, url  # no temp dir created
+
+
+@pytest.mark.asyncio
+async def test_pipeline_accepts_supported_platforms(capture_paths):
+    from app.services.video import VideoPipeline
+
+    for url in (
+        "https://www.youtube.com/watch?v=abc123",
+        "https://youtu.be/abc123",
+        "https://vt.tiktok.com/ZS123/",
+        "https://www.instagram.com/reel/xyz/",
+    ):
+        downloader = FakeDownloader()
+        pipeline = VideoPipeline(
+            FakeRouter(), downloader=downloader, temp_dir=capture_paths[0]
+        )
+        result = await pipeline.run(url)
+        assert result.status == "done", url
+        assert downloader.calls and downloader.calls[0] == "metadata", url
+        assert result.metadata["platform"] in {"youtube", "tiktok", "instagram"}
+
+
+@pytest.mark.asyncio
+async def test_legacy_capture_with_unsupported_url_fails_without_download(
+    database, capture_paths
+):
+    """A pre-whitelist queued Capture ends failed; nothing is downloaded."""
+    from app.workers.video_worker import VideoWorker
+
+    capture_id = await create_capture(database, {"url": "https://vimeo.com/123456789"})
+    downloader = FakeDownloader()
+    processor = VideoCaptureProcessor(
+        FakeRouter(), settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
+    )
+    worker = VideoWorker(database, processor, temp_dir=capture_paths[0])
+    assert await worker.run_once() == capture_id
+    async with session_scope(database) as session:
+        capture = await session.get(Capture, capture_id)
+        assert capture is not None and capture.status == "failed"
+        assert "Unsupported video platform" in (capture.error or "")
+    assert downloader.calls == []  # no yt-dlp, no downloads at all
+    assert await entry_for(database, capture_id) is None
+    assert list(capture_paths[0].iterdir()) == []

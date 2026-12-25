@@ -465,3 +465,99 @@ async def test_start_hides_mini_app_button_for_http_url(database):
     ) as client:
         assert (await post(client, make_update("/start"))).status_code == 200
     assert gateway.messages[0]["reply_markup"] is None
+
+
+@pytest.mark.asyncio
+async def test_device_revoke_command(database):
+    gateway = FakeGateway()
+    app = make_app(database, gateway)
+    async with session_scope(database) as session:
+        user = await UserRepository(session).get_or_create(OWNER_ID, is_owner=True)
+        repository = DeviceRepository(session)
+        device = await repository.register(user.id, "iPhone", "ios")
+        token = await repository.issue_token(device)
+        device_id = device.id
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Missing / malformed argument -> usage hint, nothing revoked.
+        assert (await post(client, make_update("/device_revoke"))).status_code == 200
+        assert "Использование" in gateway.messages[-1]["text"]
+        assert (await post(client, make_update("/device_revoke abc"))).status_code == 200
+        assert "Использование" in gateway.messages[-1]["text"]
+        # Unknown id -> clear "not found", nothing revoked.
+        assert (await post(client, make_update("/device_revoke 9999"))).status_code == 200
+        assert "не найдено" in gateway.messages[-1]["text"]
+        # Happy path: token revoked in DB, old token no longer resolves.
+        assert (
+            await post(client, make_update(f"/device_revoke {device_id}"))
+        ).status_code == 200
+        assert "отозван" in gateway.messages[-1]["text"]
+    async with session_scope(database) as session:
+        stored = await session.get(Device, device_id)
+        assert stored is not None and stored.revoked_at is not None
+        assert await DeviceRepository(session).get_by_token(token) is None
+
+
+@pytest.mark.asyncio
+async def test_album_transfer_to_capture_queue_is_atomic(database, monkeypatch):
+    """Capture creation + pending_states deletion commit together or not at all."""
+    from app.db.repositories import CaptureRepository as CapturesRepo
+
+    moment = utc_now()
+    store = PendingStateStore(database)
+    async with session_scope(database) as session:
+        user = await UserRepository(session).get_or_create(OWNER_ID, is_owner=True)
+        user_id = user.id
+    await store.append_album_item(
+        user_id,
+        "album-atomic",
+        {"path": "data/uploads/photo.jpg", "mime_type": "image/jpeg"},
+        caption="семья",
+        settle_seconds=1,
+        now=moment,
+    )
+    later = moment + timedelta(seconds=30)
+
+    async def boom_create(self, *args, **kwargs):
+        raise RuntimeError("simulated failure between capture and cleanup")
+
+    monkeypatch.setattr(CapturesRepo, "create", boom_create)
+    with pytest.raises(RuntimeError):
+        await store.transfer_due_albums(owner_telegram_id=OWNER_ID, now=later)
+    # Nothing committed: the pending album survives and no capture exists,
+    # so a retry after the failure cannot lose the photos.
+    assert await get_captures(database) == []
+    async with session_scope(database) as session:
+        states = list((await session.scalars(select(PendingState))).all())
+        assert len(states) == 1 and states[0].kind == "album"
+    monkeypatch.undo()
+
+    transferred = await store.transfer_due_albums(owner_telegram_id=OWNER_ID, now=later)
+    assert len(transferred) == 1 and transferred[0]["count"] == 1
+    captures = await get_captures(database)
+    assert len(captures) == 1 and captures[0].source == "photo"
+    assert captures[0].payload["caption"] == "семья"
+    async with session_scope(database) as session:
+        assert (await session.scalars(select(PendingState))).all() == []
+    # A second transfer queues nothing again (no duplicate capture).
+    assert await store.transfer_due_albums(owner_telegram_id=OWNER_ID, now=later) == []
+    assert len(await get_captures(database)) == 1
+
+
+@pytest.mark.asyncio
+async def test_aiogram_gateway_does_not_drop_pending_updates_on_webhook_setup():
+    from app.bot.gateway import AiogramGateway
+
+    gateway = AiogramGateway("123456:TESTTOKEN")
+    captured: dict = {}
+
+    class StubBot:
+        async def set_webhook(self, **kwargs):
+            captured.update(kwargs)
+            return True
+
+    gateway.bot = StubBot()
+    assert await gateway.set_webhook("https://example.org/webhook", "secret") is True
+    assert captured["url"] == "https://example.org/webhook"
+    assert captured["drop_pending_updates"] is False

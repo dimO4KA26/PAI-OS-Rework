@@ -1,5 +1,7 @@
 """Capture intake: JSON captures, multipart uploads and re-enrichment."""
 
+import socket
+
 import httpx
 import pytest
 
@@ -8,7 +10,16 @@ from app.db import session_scope
 from app.db.repositories import CaptureRepository, DeviceRepository, UserRepository
 from app.main import create_app
 
-VIDEO_URL = "https://93.184.216.34/video.mp4"
+VIDEO_URL = "https://www.youtube.com/watch?v=abc123"
+
+
+def public_dns(monkeypatch):
+    """Make every hostname resolve to a public IP (no real DNS in tests)."""
+
+    def fake_getaddrinfo(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
 def make_app(database, **overrides):
@@ -25,7 +36,8 @@ def client_for(app):
 
 
 @pytest.mark.asyncio
-async def test_create_text_and_video_captures(database, sign_init_data):
+async def test_create_text_and_video_captures(database, sign_init_data, monkeypatch):
+    public_dns(monkeypatch)
     app = make_app(database)
     headers = owner_headers(sign_init_data)
     async with client_for(app) as client:
@@ -65,6 +77,41 @@ async def test_capture_rejects_unsafe_link(database, sign_init_data):
                 "/api/v1/captures", json={"source": "link", "url": url}, headers=headers
             )
             assert response.status_code in {400, 422}, url
+
+
+@pytest.mark.asyncio
+async def test_video_source_requires_supported_platform(database, sign_init_data, monkeypatch):
+    public_dns(monkeypatch)
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    async with client_for(app) as client:
+        # Public but not whitelisted: rejected as video, accepted as a plain link.
+        for url in (
+            "https://93.184.216.34/video.mp4",
+            "https://vimeo.com/123456789",
+            "https://youtube.com.evil.example/watch?v=abc",
+            "https://nottiktok.com/video",
+        ):
+            rejected = await client.post(
+                "/api/v1/captures", json={"source": "video", "url": url}, headers=headers
+            )
+            assert rejected.status_code == 422, (url, rejected.text)
+            link = await client.post(
+                "/api/v1/captures", json={"source": "link", "url": url}, headers=headers
+            )
+            assert link.status_code == 201, (url, link.text)
+        # Whitelisted platforms (incl. subdomains / short hosts) are accepted.
+        for url in (
+            "https://www.youtube.com/watch?v=abc123",
+            "https://youtu.be/abc123",
+            "https://m.youtube.com/watch?v=abc123",
+            "https://vt.tiktok.com/ZS123/",
+            "https://www.instagram.com/reel/xyz/",
+        ):
+            accepted = await client.post(
+                "/api/v1/captures", json={"source": "video", "url": url}, headers=headers
+            )
+            assert accepted.status_code == 201, (url, accepted.text)
 
 
 @pytest.mark.asyncio

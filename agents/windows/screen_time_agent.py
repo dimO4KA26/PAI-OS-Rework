@@ -34,6 +34,7 @@ import urllib.request
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from agent_logic import (
     DEFAULT_IDLE_THRESHOLD_SECONDS,
@@ -52,6 +53,11 @@ REPORTS_PATH = "/api/v1/screen-time/reports"
 DEFAULT_SAMPLE_INTERVAL_SECONDS = 30
 DEFAULT_SYNC_INTERVAL_SECONDS = 300
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+# Plain HTTP is accepted only for loopback debugging and only when the
+# operator explicitly opts in with ALLOW_INSECURE_HTTP=1 in .env.
+ALLOW_INSECURE_HTTP_ENV = "ALLOW_INSECURE_HTTP"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class _LastInputInfo(ctypes.Structure):
@@ -91,6 +97,81 @@ def elapsed_since(previous_iso: str | None, moment: datetime, *, fallback: int) 
     if previous.tzinfo is None and moment.tzinfo is not None:
         previous = previous.replace(tzinfo=moment.tzinfo)
     return max(0, int((moment - previous).total_seconds()))
+
+
+# ---------------------------------------------------------------------------
+# API base URL policy: HTTPS everywhere, loopback HTTP only on explicit opt-in.
+# ---------------------------------------------------------------------------
+def env_allows_insecure_http(config: dict) -> bool:
+    """True only when ALLOW_INSECURE_HTTP is set to an explicit truthy value."""
+    return str(config.get(ALLOW_INSECURE_HTTP_ENV, "")).strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _same_origin(first_url: str, second_url: str) -> bool:
+    try:
+        return _origin(first_url) == _origin(second_url)
+    except ValueError:
+        return False
+
+
+def validate_api_base_url(api_base: str, *, allow_insecure_http: bool = False) -> str:
+    """Return the normalized base URL or raise ValueError.
+
+    ``https://`` is always accepted. ``http://`` is accepted only for
+    loopback hosts (localhost / 127.0.0.1 / ::1) and only when
+    ``allow_insecure_http`` is set explicitly. Credentials embedded in the
+    URL, whitespace and malformed ports are rejected. Error messages are
+    fixed strings: they never echo the URL (or anything secret-like) back.
+    """
+    raw = (api_base or "").strip()
+    if not raw or any(char.isspace() or ord(char) < 0x20 for char in raw):
+        raise ValueError("API_BASE_URL is empty or malformed")
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port  # raises ValueError on a malformed/out-of-range port
+    except ValueError as exc:
+        raise ValueError("API_BASE_URL is malformed") from exc
+    if parsed.username or parsed.password:
+        raise ValueError("API_BASE_URL must not contain credentials")
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("API_BASE_URL has no host")
+    if scheme == "https":
+        return raw.rstrip("/")
+    if scheme == "http" and allow_insecure_http and host in _LOCAL_HTTP_HOSTS:
+        return raw.rstrip("/")
+    raise ValueError(
+        "API_BASE_URL must use https:// (http://localhost or http://127.0.0.1 "
+        "is allowed only with ALLOW_INSECURE_HTTP=1)"
+    )
+
+
+class _NoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within the original origin.
+
+    urllib forwards custom headers (including ``Authorization``) across
+    redirects by default, which would leak the device Bearer token to a
+    third-party host or downgrade it to plain HTTP. Returning None stops
+    the redirect; urlopen then raises HTTPError and the send fails closed.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoCrossOriginRedirectHandler())
 
 
 # ---------------------------------------------------------------------------
@@ -161,9 +242,26 @@ def collect_windows_sample() -> tuple[str, int] | None:
 # ---------------------------------------------------------------------------
 # Upload and offline queue.
 # ---------------------------------------------------------------------------
-def send_report(api_base: str, token: str, payload: dict, *, timeout: int = 20) -> bool:
-    """POST one report; True only on a 2xx answer."""
-    url = api_base.rstrip("/") + REPORTS_PATH
+def send_report(
+    api_base: str,
+    token: str,
+    payload: dict,
+    *,
+    timeout: int = 20,
+    allow_insecure_http: bool = False,
+) -> bool:
+    """POST one report; True only on a 2xx answer.
+
+    The base URL is re-validated on every send and redirects are followed
+    only within the original origin, so the Bearer token can never be
+    forwarded to a third-party host or downgraded to plain HTTP.
+    """
+    try:
+        base = validate_api_base_url(api_base, allow_insecure_http=allow_insecure_http)
+    except ValueError as exc:
+        print(f"[agent] refusing to send: {exc}", file=sys.stderr)
+        return False
+    url = base + REPORTS_PATH
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -175,19 +273,21 @@ def send_report(api_base: str, token: str, payload: dict, *, timeout: int = 20) 
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _build_opener().open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
     except (urllib.error.URLError, OSError, ValueError):
         return False
 
 
-def flush_queue(api_base: str, token: str, queue: OfflineQueue) -> bool:
+def flush_queue(
+    api_base: str, token: str, queue: OfflineQueue, *, allow_insecure_http: bool = False
+) -> bool:
     """Retry queued reports; stop at the first failure and keep the rest."""
     pending = queue.load()
     if not pending:
         return True
     for index, item in enumerate(pending):
-        if not send_report(api_base, token, item):
+        if not send_report(api_base, token, item, allow_insecure_http=allow_insecure_http):
             queue.replace(pending[index:])
             return False
     queue.clear()
@@ -195,13 +295,18 @@ def flush_queue(api_base: str, token: str, queue: OfflineQueue) -> bool:
 
 
 def sync_report(
-    api_base: str, token: str, queue: OfflineQueue, payload: dict
+    api_base: str,
+    token: str,
+    queue: OfflineQueue,
+    payload: dict,
+    *,
+    allow_insecure_http: bool = False,
 ) -> bool:
     """Send queued reports first, then the current snapshot."""
-    if not flush_queue(api_base, token, queue):
+    if not flush_queue(api_base, token, queue, allow_insecure_http=allow_insecure_http):
         queue.append(payload)
         return False
-    if send_report(api_base, token, payload):
+    if send_report(api_base, token, payload, allow_insecure_http=allow_insecure_http):
         return True
     queue.append(payload)
     return False
@@ -249,8 +354,16 @@ def sync_tick(config: dict[str, str], payload: dict) -> bool:
     if not api_base or not token:
         print("[agent] API_BASE_URL and DEVICE_TOKEN are required in .env", file=sys.stderr)
         return False
+    allow_http = env_allows_insecure_http(config)
+    try:
+        validated_base = validate_api_base_url(api_base, allow_insecure_http=allow_http)
+    except ValueError as exc:
+        # Never queue against a rejected base URL: every retry would fail
+        # the same way and the offline queue would only grow.
+        print(f"[agent] {exc}", file=sys.stderr)
+        return False
     queue = OfflineQueue(config.get("QUEUE_FILE") or SCRIPT_DIR / "queue.json")
-    if sync_report(api_base, token, queue, payload):
+    if sync_report(validated_base, token, queue, payload, allow_insecure_http=allow_http):
         print(f"[agent] synced: {payload['total_screen_time_seconds']}s, queue=0")
         return True
     print(

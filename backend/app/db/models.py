@@ -151,6 +151,9 @@ class Reminder(TimestampMixin, Base):
     task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
     remind_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    # When this reminder was claimed into the intermediate "sending" state;
+    # stuck claims are recovered back to "pending" after a timeout.
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     cancelled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 

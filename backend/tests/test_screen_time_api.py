@@ -604,3 +604,33 @@ async def test_weekly_comparison_current_vs_previous(database, sign_init_data):
     )
     assert body["previous"]["days"] == 3
     assert body["current"]["days"] == current_days
+
+
+@pytest.mark.asyncio
+async def test_apps_list_is_capped_at_200_entries(database, sign_init_data):
+    app = make_app(database)
+    headers = owner_headers(sign_init_data)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        device = await register_device(client, headers, name="iPhone", platform="ios")
+        bearer = {"Authorization": f"Bearer {device['token']}"}
+
+        def payload(apps_count: int):
+            return {
+                "collected_at": IPHONE_PAYLOAD["collected_at"],
+                "date": IPHONE_PAYLOAD["date"],
+                "total_screen_time_seconds": apps_count,
+                "apps": [
+                    {"name": f"App{i}", "duration_seconds": 1} for i in range(apps_count)
+                ],
+                "platform": "ios",
+            }
+
+        accepted = await client.post(
+            "/api/v1/screen-time/reports", json=payload(200), headers=bearer
+        )
+        assert accepted.status_code == 201, accepted.text
+        rejected = await client.post(
+            "/api/v1/screen-time/reports", json=payload(201), headers=bearer
+        )
+        assert rejected.status_code == 422

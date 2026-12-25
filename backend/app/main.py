@@ -117,7 +117,14 @@ def create_app(
             if engine is not None:
                 await engine.dispose()
 
-    application = FastAPI(title="Personal AI OS", lifespan=lifespan)
+    is_production = settings.app_env.strip().lower() == "production"
+    application = FastAPI(
+        title="Personal AI OS",
+        lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
+    )
     application.add_middleware(CORSMiddleware, **_cors_options(settings))
     application.state.settings = settings
     application.state.bot = None
