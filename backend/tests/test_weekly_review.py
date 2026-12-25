@@ -439,3 +439,103 @@ async def test_review_command_sends_escaped_summary(database):
     async with session_scope(database) as session:
         review = await session.scalar(select(WeeklyReview).where(WeeklyReview.user_id == owner_id))
         assert review is not None
+
+
+@pytest.mark.asyncio
+async def test_stuck_sending_reminder_is_recovered_and_fresh_claim_is_left_alone(database):
+    owner_id, _ = await seed_week(database)
+    gateway = FakeGateway()
+    bot = TelegramBotApp(make_settings(), database, gateway=gateway)
+    jobs = BotScheduledJobs(bot, database, clock=lambda: SUNDAY_EVENING)
+    past = SUNDAY_EVENING - timedelta(hours=2)
+    async with session_scope(database) as session:
+        task = Task(user_id=owner_id, title="Зависшее напоминание", status="active")
+        session.add(task)
+        await session.flush()
+        stuck = Reminder(
+            task_id=task.id,
+            remind_at=past,
+            status="sending",
+            claimed_at=SUNDAY_EVENING - timedelta(hours=1),
+        )
+        session.add(stuck)
+        await session.flush()
+        stuck_id = stuck.id
+
+    assert await jobs.send_due_reminders() == 1
+    assert len(gateway.messages) == 1
+    async with session_scope(database) as session:
+        reminder = await session.get(Reminder, stuck_id)
+        assert reminder.status == "sent"
+        assert reminder.sent_at == SUNDAY_EVENING
+
+    # A fresh "sending" claim (another live instance) is not touched.
+    async with session_scope(database) as session:
+        task2 = Task(user_id=owner_id, title="Свежий claim", status="active")
+        session.add(task2)
+        await session.flush()
+        fresh = Reminder(
+            task_id=task2.id,
+            remind_at=past,
+            status="sending",
+            claimed_at=SUNDAY_EVENING - timedelta(seconds=10),
+        )
+        session.add(fresh)
+        await session.flush()
+        fresh_id = fresh.id
+    assert await jobs.send_due_reminders() == 0
+    assert len(gateway.messages) == 1
+    async with session_scope(database) as session:
+        reminder = await session.get(Reminder, fresh_id)
+        assert reminder.status == "sending"
+        assert reminder.sent_at is None
+
+
+@pytest.mark.asyncio
+async def test_weekly_review_stale_sending_marker_reclaimed_and_failure_releases(database):
+    await seed_week(database)
+    settings = make_settings()
+    marker_key = f"{WEEKLY_REVIEW_MARKER_PREFIX}{WEEK_START}"
+    # Fresh sending claim by someone else: nothing is sent.
+    async with session_scope(database) as session:
+        session.add(
+            Setting(
+                key=marker_key,
+                value={"status": "sending", "claimed_at": SUNDAY_EVENING.isoformat()},
+            )
+        )
+    gateway = FakeGateway()
+    bot = TelegramBotApp(settings, database, gateway=gateway, clock=lambda: SUNDAY_EVENING)
+    jobs = BotScheduledJobs(bot, database, clock=lambda: SUNDAY_EVENING)
+    assert await jobs.send_weekly_review() is False
+    assert gateway.messages == []
+
+    # Stale sending claim (crashed sender): reclaimed and sent exactly once.
+    async with session_scope(database) as session:
+        marker = await session.get(Setting, marker_key)
+        marker.value = {
+            "status": "sending",
+            "claimed_at": (SUNDAY_EVENING - timedelta(hours=1)).isoformat(),
+        }
+    assert await jobs.send_weekly_review() is True
+    assert len(gateway.messages) == 1
+    async with session_scope(database) as session:
+        marker = await session.get(Setting, marker_key)
+        assert marker.value["status"] == "sent"
+
+    # A failed send releases the claim so the next tick can retry.
+    async with session_scope(database) as session:
+        await session.delete(marker)
+    class FlakyGateway(FakeGateway):
+        async def send_message(self, chat_id, text, *, reply_markup=None):
+            raise RuntimeError("telegram unavailable")
+
+    flaky_bot = TelegramBotApp(
+        settings, database, gateway=FlakyGateway(), clock=lambda: SUNDAY_EVENING
+    )
+    flaky_jobs = BotScheduledJobs(flaky_bot, database, clock=lambda: SUNDAY_EVENING)
+    assert await flaky_jobs.send_weekly_review() is False
+    async with session_scope(database) as session:
+        assert await session.get(Setting, marker_key) is None
+    assert await jobs.send_weekly_review() is True
+    assert len(gateway.messages) == 2

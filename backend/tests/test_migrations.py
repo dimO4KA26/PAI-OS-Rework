@@ -69,6 +69,10 @@ def test_initial_migration_creates_all_tables_and_fts(tmp_path):
             for row in connection.execute("PRAGMA foreign_key_list(screen_time_reports)")
         }
         assert screen_fks == {("user_id", "users", "id"), ("device_id", "devices", "id")}
+        reminder_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(reminders)")
+        }
+        assert {"status", "claimed_at", "sent_at"} <= reminder_columns
     run_alembic(database, "downgrade", "base")
     with sqlite3.connect(database) as connection:
         tables = {

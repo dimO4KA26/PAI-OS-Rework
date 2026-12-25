@@ -5,7 +5,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import mask_secrets
@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 WEEKLY_REVIEW_MARKER_PREFIX = "bot:weekly_review_sent:"
 WEEKLY_REVIEW_SUNDAY_HOUR = 19
+# A "sending" claim older than this is treated as stuck (crashed between
+# claim and send) and becomes reclaimable / recoverable again.
+WEEKLY_REVIEW_CLAIM_TIMEOUT_SECONDS = 600
+REMINDER_CLAIM_TIMEOUT_SECONDS = 300
 REMINDER_BATCH_SIZE = 50
 
 
@@ -60,13 +64,8 @@ class BotScheduledJobs:
         week_start = local.date() - timedelta(days=local.weekday())
         marker_key = f"{WEEKLY_REVIEW_MARKER_PREFIX}{week_start.isoformat()}"
 
-        async with session_scope(self.session_factory) as session:
-            await self._begin_immediate(session)
-            if await session.get(Setting, marker_key) is not None:
-                return False
-            session.add(Setting(key=marker_key, value=moment.isoformat()))
-            await session.flush()
-
+        if not await self._claim_weekly_review_marker(marker_key, moment):
+            return False
         try:
             async with session_scope(self.session_factory) as session:
                 user = await UserRepository(session).get_or_create(owner_id, is_owner=True)
@@ -79,16 +78,104 @@ class BotScheduledJobs:
             await bot_app.send_review(review["week_start"], review["week_end"], review["summary"])
         except Exception as exc:
             logger.warning("Weekly review delivery failed: %s", mask_secrets(str(exc)))
-            async with session_scope(self.session_factory) as session:
-                marker = await session.get(Setting, marker_key)
-                if marker is not None:
-                    await session.delete(marker)
-                    await session.flush()
+            await self._finish_weekly_review_marker(marker_key, moment, sent=False)
             return False
+        await self._finish_weekly_review_marker(marker_key, moment, sent=True)
         return True
 
+    async def _claim_weekly_review_marker(self, marker_key: str, moment: datetime) -> bool:
+        """Atomically claim this week's review slot in ``sending`` state.
+
+        The final ``sent`` marker is written only after an actual
+        successful Telegram send (see ``_finish_weekly_review_marker``),
+        so a crash between claim and send leaves a stale ``sending``
+        marker that becomes reclaimable after the claim timeout instead
+        of silently losing that week's review. Legacy plain-timestamp
+        markers (pre-claim format) are treated as already sent.
+        """
+        claimed_value = {"status": "sending", "claimed_at": moment.isoformat()}
+        async with session_scope(self.session_factory) as session:
+            await self._begin_immediate(session)
+            marker = await session.get(Setting, marker_key)
+            if marker is None:
+                session.add(Setting(key=marker_key, value=claimed_value))
+            elif isinstance(marker.value, dict):
+                if marker.value.get("status") == "sent":
+                    return False
+                claimed_at = self._parse_claim_time(marker.value.get("claimed_at"))
+                fresh = (
+                    claimed_at is not None
+                    and claimed_at
+                    > moment - timedelta(seconds=WEEKLY_REVIEW_CLAIM_TIMEOUT_SECONDS)
+                )
+                if marker.value.get("status") == "sending" and fresh:
+                    return False
+                marker.value = claimed_value
+            else:
+                return False
+            await session.flush()
+        return True
+
+    async def _finish_weekly_review_marker(
+        self, marker_key: str, moment: datetime, *, sent: bool
+    ) -> None:
+        """Finalize our claim: mark ``sent`` after delivery, else release it.
+
+        Guarded by our own ``claimed_at`` stamp so a reclaim by another
+        instance (after timeout) is never overwritten by a late finisher.
+        """
+        async with session_scope(self.session_factory) as session:
+            await self._begin_immediate(session)
+            marker = await session.get(Setting, marker_key)
+            if marker is None or not isinstance(marker.value, dict):
+                return
+            if marker.value.get("claimed_at") != moment.isoformat():
+                return
+            if sent:
+                marker.value = {
+                    "status": "sent",
+                    "claimed_at": moment.isoformat(),
+                    "sent_at": moment.isoformat(),
+                }
+            else:
+                await session.delete(marker)
+            await session.flush()
+
+    @staticmethod
+    def _parse_claim_time(value: object) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            return to_utc(datetime.fromisoformat(value))
+        except ValueError:
+            return None
+
+    async def _recover_stuck_reminders(self, session: AsyncSession, moment: datetime) -> None:
+        """Return reminders stuck in ``sending`` (crash after claim) to pending.
+
+        Runs on every tick, which covers process restarts: a claim whose
+        ``claimed_at`` is older than the claim timeout (or missing) can
+        only come from an interrupted send, so it is safely retried.
+        """
+        cutoff = moment - timedelta(seconds=REMINDER_CLAIM_TIMEOUT_SECONDS)
+        await session.execute(
+            update(Reminder)
+            .where(
+                Reminder.status == "sending",
+                or_(Reminder.claimed_at.is_(None), Reminder.claimed_at <= cutoff),
+            )
+            .values(status="pending", claimed_at=None)
+        )
+
     async def send_due_reminders(self) -> int:
-        """Atomically claim due pending reminders and send them once; ignore cancelled."""
+        """Claim due reminders into ``sending``, send, then mark ``sent``.
+
+        The ``sent`` status (and ``sent_at``) is written only after the
+        Telegram send actually succeeds; a failed send rolls the claim
+        back to ``pending`` and a crashed send is recovered by
+        ``_recover_stuck_reminders`` on a later tick. Cancelled reminders
+        are ignored.
+        """
         bot_app = self.bot_app
         if bot_app is None or bot_app.gateway is None:
             return 0
@@ -99,6 +186,7 @@ class BotScheduledJobs:
         claimed: list[tuple[int, str]] = []
         async with session_scope(self.session_factory) as session:
             await self._begin_immediate(session)
+            await self._recover_stuck_reminders(session, moment)
             owner = await UserRepository(session).get_by_telegram_id(owner_id)
             if owner is None:
                 return 0
@@ -123,7 +211,7 @@ class BotScheduledJobs:
                 result = await session.execute(
                     update(Reminder)
                     .where(Reminder.id == reminder_id, Reminder.status == "pending")
-                    .values(status="sent", sent_at=moment)
+                    .values(status="sending", claimed_at=moment)
                 )
                 if result.rowcount == 1:
                     claimed.append((reminder_id, str(title)))
@@ -134,7 +222,6 @@ class BotScheduledJobs:
                 await bot_app.gateway.send_message(
                     owner_id, f"{bold('Напоминание')}\n{esc(title)}"
                 )
-                sent += 1
             except Exception as exc:
                 logger.warning("Reminder delivery failed: %s", mask_secrets(str(exc)))
                 async with session_scope(self.session_factory) as session:
@@ -142,11 +229,24 @@ class BotScheduledJobs:
                         update(Reminder)
                         .where(
                             Reminder.id == reminder_id,
-                            Reminder.status == "sent",
-                            Reminder.sent_at == moment,
+                            Reminder.status == "sending",
+                            Reminder.claimed_at == moment,
                         )
-                        .values(status="pending", sent_at=None)
+                        .values(status="pending", claimed_at=None)
                     )
+                continue
+            async with session_scope(self.session_factory) as session:
+                result = await session.execute(
+                    update(Reminder)
+                    .where(
+                        Reminder.id == reminder_id,
+                        Reminder.status == "sending",
+                        Reminder.claimed_at == moment,
+                    )
+                    .values(status="sent", sent_at=moment)
+                )
+                if result.rowcount == 1:
+                    sent += 1
         return sent
 
     async def cleanup_pending_states(self) -> int:

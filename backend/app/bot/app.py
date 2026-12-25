@@ -8,8 +8,6 @@ from aiogram.types import Update
 from app.ai import AIRouter
 from app.core.config import Settings
 from app.core.time import utc_now
-from app.db.engine import session_scope
-from app.db.repositories import CaptureRepository, UserRepository
 
 from .formatting import bold, esc
 from .gateway import AiogramGateway, BotGateway, is_valid_bot_token
@@ -68,24 +66,26 @@ class TelegramBotApp:
         await self.dispatcher.feed_update(self.bot, update)
 
     async def finalize_due_albums(self, *, now=None) -> int:
-        """Create one photo Capture per matured album stored in pending_states."""
-        albums = await self.state.claim_due_albums(now=now)
+        """Move matured albums into the captures queue atomically.
+
+        The album-to-Capture transfer and the pending_states cleanup
+        commit in a single SQLite transaction (see
+        ``PendingStateStore.transfer_due_albums``), so a crash can
+        neither lose an album nor queue it twice. Owner notifications
+        are sent only after that commit.
+        """
         owner_id = self.settings.owner_telegram_id
-        for album in albums:
-            items = list((album.get("payload") or {}).get("items") or [])
-            if not items or owner_id is None:
-                continue
-            caption = str((album.get("payload") or {}).get("caption") or "")
-            async with session_scope(self.session_factory) as session:
-                user = await UserRepository(session).get_or_create(owner_id, is_owner=True)
-                await CaptureRepository(session).create(
-                    user.id, "photo", {"images": items, "caption": caption}
-                )
-            if self.gateway is not None:
-                count = bold(f"{len(items)} фото")
-                preview = f": {esc(caption[:120])}" if caption else ""
+        if owner_id is None:
+            return 0
+        transferred = await self.state.transfer_due_albums(
+            owner_telegram_id=owner_id, now=now
+        )
+        if self.gateway is not None:
+            for album in transferred:
+                count = bold(f"{album['count']} фото")
+                preview = f": {esc(album['caption'][:120])}" if album["caption"] else ""
                 await self.gateway.send_message(owner_id, f"Принял {count} в очередь{preview}.")
-        return len(albums)
+        return len(transferred)
 
     async def send_review(self, week_start: object, week_end: object, summary: str) -> None:
         """Send an escaped weekly review to the owner."""

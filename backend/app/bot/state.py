@@ -16,6 +16,7 @@ from app.core.paths import validate_capture_path
 from app.core.time import to_utc, utc_now
 from app.db.engine import session_scope
 from app.db.models import PendingState
+from app.db.repositories import CaptureRepository, UserRepository
 
 ALBUM_KIND = "album"
 CLARIFICATION_KIND = "clarification"
@@ -102,26 +103,25 @@ class PendingStateStore:
                 state.expires_at = expires_at
             await session.flush()
 
+    @staticmethod
+    def _due_albums_query(moment: datetime):
+        return (
+            select(PendingState)
+            .where(
+                PendingState.kind == ALBUM_KIND,
+                PendingState.expires_at > moment,
+                func.json_extract(PendingState.payload, "$.finalize_at") <= moment.isoformat(),
+            )
+            .order_by(PendingState.created_at, PendingState.id)
+        )
+
     async def claim_due_albums(self, *, now: datetime | None = None) -> list[dict]:
         """Atomically take matured albums out of the table so no instance sends them twice."""
         moment = self._now(now)
         result: list[dict] = []
         async with session_scope(self.session_factory) as session:
             await self._begin_immediate(session)
-            rows = list(
-                (
-                    await session.scalars(
-                        select(PendingState)
-                        .where(
-                            PendingState.kind == ALBUM_KIND,
-                            PendingState.expires_at > moment,
-                            func.json_extract(PendingState.payload, "$.finalize_at")
-                            <= moment.isoformat(),
-                        )
-                        .order_by(PendingState.created_at, PendingState.id)
-                    )
-                ).all()
-            )
+            rows = list((await session.scalars(self._due_albums_query(moment))).all())
             for row in rows:
                 payload = row.payload if isinstance(row.payload, dict) else {}
                 result.append({"user_id": row.user_id, "payload": payload})
@@ -129,6 +129,45 @@ class PendingStateStore:
             if rows:
                 await session.flush()
         return result
+
+    async def transfer_due_albums(
+        self, *, owner_telegram_id: int, now: datetime | None = None
+    ) -> list[dict]:
+        """Atomically move matured albums into the captures queue.
+
+        Creating the photo ``Capture`` rows and deleting the consumed
+        ``pending_states`` rows happen in ONE SQLite transaction
+        (``BEGIN IMMEDIATE``): either both commit — the album is queued
+        exactly once and its pending row is gone — or neither does, so
+        a crash between the two steps can no longer lose the photos.
+        Empty payloads are consumed without creating a capture, exactly
+        like ``claim_due_albums``. Returns per-album summaries so the
+        caller can notify the owner only after the commit.
+        """
+        moment = self._now(now)
+        transferred: list[dict] = []
+        async with session_scope(self.session_factory) as session:
+            await self._begin_immediate(session)
+            rows = list((await session.scalars(self._due_albums_query(moment))).all())
+            if not rows:
+                return []
+            user = await UserRepository(session).get_or_create(
+                owner_telegram_id, is_owner=True
+            )
+            for row in rows:
+                payload = row.payload if isinstance(row.payload, dict) else {}
+                items = list(payload.get("items") or [])
+                caption = str(payload.get("caption") or "")
+                if items:
+                    await CaptureRepository(session).create(
+                        user.id, "photo", {"images": items, "caption": caption}
+                    )
+                    transferred.append(
+                        {"user_id": row.user_id, "count": len(items), "caption": caption}
+                    )
+                await session.delete(row)
+            await session.flush()
+        return transferred
 
     async def prune_expired(self, *, now: datetime | None = None) -> int:
         """Drop expired pending states and remove their uploaded files."""
