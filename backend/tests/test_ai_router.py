@@ -99,6 +99,87 @@ async def test_groq_whisper_role_sends_audio_multipart():
 
 
 @pytest.mark.asyncio
+async def test_groq_whisper_is_deterministic_and_requests_verbose_json():
+    """temperature=0 + verbose_json, and language is optional (auto-detect)."""
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "text": "Сегодня разберём технику тяги.",
+                "language": "russian",
+                "duration": 12.34,
+                "segments": [],
+            },
+        )
+
+    async with AIRouter(settings(), transport=httpx.MockTransport(handler)) as router:
+        response = await router.audio(
+            b"audio-data", audio_filename="audio.mp3", audio_mime_type="audio/mpeg"
+        )
+    body = calls[0].content
+    assert b'name="temperature"' in body and b"\r\n\r\n0\r\n" in body
+    assert b'name="response_format"' in body and b"verbose_json" in body
+    assert b'name="language"' not in body  # auto-detect stays the default
+    assert b'filename="audio.mp3"' in body
+    assert b"Content-Type: audio/mpeg" in body
+    # verbose_json fields are kept for diagnostics, the text stays usable.
+    assert response.text == "Сегодня разберём технику тяги."
+    assert response.language == "russian"
+    assert response.duration == 12.34
+
+
+@pytest.mark.asyncio
+async def test_groq_whisper_forwards_optional_language_hint():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"text": "Сегодня разберём технику тяги."})
+
+    async with AIRouter(settings(), transport=httpx.MockTransport(handler)) as router:
+        response = await router.audio(
+            b"audio-data",
+            audio_filename="audio.mp3",
+            audio_mime_type="audio/mpeg",
+            audio_language="ru",
+        )
+    body = calls[0].content
+    assert b'name="language"' in body
+    assert b"\r\n\r\nru\r\n" in body
+    # Plain {"text": ...} without verbose fields must not break anything.
+    assert response.text == "Сегодня разберём технику тяги."
+    assert response.language is None and response.duration is None
+
+
+@pytest.mark.asyncio
+async def test_audio_request_keeps_language_through_router_normalization():
+    from app.ai import AIRequest
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"text": "ok"})
+
+    request = AIRequest(
+        role=AIRole.audio,
+        audio=b"audio-data",
+        audio_filename="audio.m4a",
+        audio_mime_type="audio/mp4",
+        audio_language="ru",
+    )
+    async with AIRouter(settings(), transport=httpx.MockTransport(handler)) as router:
+        await router.route(request)
+    body = calls[0].content
+    assert b'filename="audio.m4a"' in body
+    assert b"Content-Type: audio/mp4" in body
+    assert b"\r\n\r\nru\r\n" in body
+
+
+@pytest.mark.asyncio
 async def test_gemini_vision_and_search_requests():
     calls = []
 
