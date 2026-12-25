@@ -2,18 +2,23 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from os import stat_result
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.bot.status import CaptureStatusUpdater, status_updater_from_payload
 from app.core.logging import mask_secrets
 from app.core.paths import CapturePathError, async_validate_capture_path, validate_capture_path
+from app.core.time import DEFAULT_TIMEZONE
 from app.db.engine import session_scope
 from app.db.models import Capture
 from app.db.repositories import CaptureRepository
 from app.services.captures import VideoCaptureProcessor
+from app.workers.capture_worker import invoke_capture_processor
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +45,9 @@ class VideoWorker:
         concurrency: int = 1,
         poll_interval: float = 2,
         temp_dir: str | Path | None = None,
+        gateway: Any | None = None,
+        gateway_provider: Callable[[], Any | None] | None = None,
+        timezone: str = DEFAULT_TIMEZONE,
     ) -> None:
         if concurrency != 1:
             raise ValueError("VIDEO_CONCURRENCY must be 1")
@@ -48,6 +56,13 @@ class VideoWorker:
         self.poll_interval = poll_interval
         self.temp_dir = Path(temp_dir) if temp_dir else None
         self.semaphore = asyncio.Semaphore(concurrency)
+        self.gateway = gateway
+        self.gateway_provider = gateway_provider
+        self.timezone = timezone
+
+    def _status_updater(self, payload: dict) -> CaptureStatusUpdater:
+        gateway = self.gateway_provider() if self.gateway_provider is not None else self.gateway
+        return status_updater_from_payload(gateway, payload, timezone=self.timezone)
 
     async def _cleanup(self, payload: dict) -> None:
         if self.temp_dir is None:
@@ -70,7 +85,8 @@ class VideoWorker:
                     return None
                 capture_id = capture.id
                 attempts = capture.attempts
-            payload = capture.payload or {}
+            payload = dict(capture.payload or {})
+            updater = self._status_updater(payload)
             try:
                 async with session_scope(self.session_factory) as session:
                     capture = await session.get(Capture, capture_id)
@@ -81,14 +97,14 @@ class VideoWorker:
                             await async_validate_capture_path(str(payload["file_path"]))
                         else:
                             await inspect_video_file(str(payload["file_path"]))
-                    if hasattr(self.processor, "process"):
-                        result = await self.processor.process(capture, session)
-                    else:
-                        result = await self.processor(capture, session)
+                    result = await invoke_capture_processor(
+                        self.processor, capture, session, status=updater
+                    )
                     if not await CaptureRepository(session).mark_done(
                         capture_id, result, expected_attempts=attempts
                     ):
                         raise RuntimeError("Capture attempt was superseded")
+                await updater.finish(result)
                 logger.info("Video capture processed: %s", capture_id)
             except asyncio.CancelledError:
                 async with session_scope(self.session_factory) as session:
@@ -100,6 +116,7 @@ class VideoWorker:
                         capture_id, exc, expected_attempts=attempts
                     )
                 if marked:
+                    await updater.fail(exc)
                     logger.warning(
                         "Video capture failed: %s (%s)", capture_id, mask_secrets(str(exc))
                     )

@@ -3,16 +3,19 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     Principal,
+    get_app_settings,
     get_session,
     require_owner_or_device,
     require_owner_tg,
 )
+from app.bot.status import send_initial_status, status_fields
+from app.core.config import Settings
 from app.core.net import SSRFError, async_validate_external_url
 from app.core.time import utc_now
 from app.db.models import Capture
@@ -139,6 +142,24 @@ async def _auto_source(payload: CaptureIn, text: str) -> tuple[str, dict]:
     return "text", {"text": text}
 
 
+async def _attach_initial_status(
+    request: Request,
+    settings: Settings,
+    source: str,
+    payload: dict,
+    *,
+    preview: str | None = None,
+) -> dict:
+    """Send the single live status message to the owner and record its IDs."""
+    bot = getattr(request.app.state, "bot", None)
+    gateway = getattr(bot, "gateway", None) if bot is not None else None
+    ids = await send_initial_status(
+        gateway, settings.owner_telegram_id, source, preview=preview
+    )
+    payload.update(status_fields(ids))
+    return payload
+
+
 @router.post("", response_model=CaptureOut, status_code=status.HTTP_201_CREATED)
 @router.post(
     "/",
@@ -148,8 +169,10 @@ async def _auto_source(payload: CaptureIn, text: str) -> tuple[str, dict]:
 )
 async def create_capture(
     payload: CaptureIn,
+    request: Request,
     principal: Principal = Depends(require_owner_or_device),
     session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_app_settings),
 ) -> dict:
     text = (payload.text or "").strip()
     if payload.source == "auto":
@@ -158,18 +181,26 @@ async def create_capture(
         routed_source, data = await _explicit_source(payload, text)
     if payload.title:
         data["title"] = payload.title.strip()
+    preview = (
+        data.get("text")
+        if routed_source == "text"
+        else (data.get("title") or data.get("url"))
+    )
+    await _attach_initial_status(request, settings, routed_source, data, preview=preview)
     capture = await CaptureRepository(session).create(principal.user_id, routed_source, data)
     return _out(capture)
 
 
 @router.post("/upload", response_model=CaptureOut, status_code=status.HTTP_201_CREATED)
 async def upload_capture(
+    request: Request,
     kind: Annotated[Literal["photo", "voice"], Form()],
     file: Annotated[UploadFile, File()],
     caption: Annotated[str | None, Form()] = None,
     text: Annotated[str | None, Form()] = None,
     principal: Principal = Depends(require_owner_or_device),
     session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_app_settings),
 ) -> dict:
     data = await file.read(MAX_UPLOAD_BYTES[kind] + 1)
     if len(data) > MAX_UPLOAD_BYTES[kind]:
@@ -196,6 +227,7 @@ async def upload_capture(
             },
             "caption": note,
         }
+    await _attach_initial_status(request, settings, kind, payload, preview=note or None)
     try:
         capture = await CaptureRepository(session).create(principal.user_id, kind, payload)
     except Exception:

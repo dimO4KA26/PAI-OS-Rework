@@ -23,6 +23,21 @@ class CaptureRepository:
     async def get(self, capture_id: int) -> Capture | None:
         return await self.session.get(Capture, capture_id)
 
+    async def attach_status_message(
+        self, capture_id: int, chat_id: int, message_id: int
+    ) -> bool:
+        capture = await self.session.get(Capture, capture_id, populate_existing=True)
+        if capture is None:
+            return False
+        payload = dict(capture.payload or {})
+        if payload.get("status_message_id") is not None:
+            return False
+        payload["status_chat_id"] = chat_id
+        payload["status_message_id"] = message_id
+        capture.payload = payload
+        await self.session.flush()
+        return True
+
     async def claim_next(self, *, video: bool) -> Capture | None:
         source_filter = Capture.source == "video" if video else Capture.source != "video"
         candidate = (

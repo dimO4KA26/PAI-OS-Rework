@@ -8,11 +8,14 @@ from aiogram.types import Update
 from app.ai import AIRouter
 from app.core.config import Settings
 from app.core.time import utc_now
+from app.db.engine import session_scope
+from app.db.repositories import CaptureRepository
 
 from .formatting import bold, esc
 from .gateway import AiogramGateway, BotGateway, is_valid_bot_token
 from .handlers import create_router
 from .state import PendingStateStore
+from .status import send_initial_status
 
 
 class OwnerOnlyMiddleware(BaseMiddleware):
@@ -82,9 +85,19 @@ class TelegramBotApp:
         )
         if self.gateway is not None:
             for album in transferred:
-                count = bold(f"{album['count']} фото")
-                preview = f": {esc(album['caption'][:120])}" if album["caption"] else ""
-                await self.gateway.send_message(owner_id, f"Принял {count} в очередь{preview}.")
+                ids = await send_initial_status(
+                    self.gateway,
+                    owner_id,
+                    "photo",
+                    preview=album["caption"] or None,
+                    count=album["count"],
+                )
+                capture_id = album.get("capture_id")
+                if ids is not None and isinstance(capture_id, int):
+                    async with session_scope(self.session_factory) as session:
+                        await CaptureRepository(session).attach_status_message(
+                            capture_id, ids[0], ids[1]
+                        )
         return len(transferred)
 
     async def send_review(self, week_start: object, week_end: object, summary: str) -> None:

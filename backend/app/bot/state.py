@@ -159,11 +159,16 @@ class PendingStateStore:
                 items = list(payload.get("items") or [])
                 caption = str(payload.get("caption") or "")
                 if items:
-                    await CaptureRepository(session).create(
+                    capture = await CaptureRepository(session).create(
                         user.id, "photo", {"images": items, "caption": caption}
                     )
                     transferred.append(
-                        {"user_id": row.user_id, "count": len(items), "caption": caption}
+                        {
+                            "user_id": row.user_id,
+                            "capture_id": capture.id,
+                            "count": len(items),
+                            "caption": caption,
+                        }
                     )
                 await session.delete(row)
             await session.flush()

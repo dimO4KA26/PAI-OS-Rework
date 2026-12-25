@@ -30,6 +30,7 @@ from app.services.video_platforms import is_supported_video_url
 from app.services.weekly_review import WeeklyReviewService
 
 from .formatting import bold, code, esc, format_duration
+from .status import send_initial_status, status_fields
 
 if TYPE_CHECKING:
     from app.bot.app import TelegramBotApp
@@ -267,14 +268,15 @@ async def _handle_photo(bot_app: "TelegramBotApp", message: Message, user_id: in
         await bot_app.finalize_due_albums(now=bot_app.clock())
     else:
         caption = (message.caption or "").strip()
+        ids = await send_initial_status(
+            bot_app.gateway, message.chat.id, "photo", preview=caption or None
+        )
         await _add_capture(
             bot_app,
             user_id,
             "photo",
-            {"images": [item], "caption": caption},
+            {"images": [item], "caption": caption, **status_fields(ids)},
         )
-        preview = f": {esc(caption[:120])}" if caption else ""
-        await _send(bot_app, message.chat.id, f"Принял {bold('фото')} в очередь{preview}.")
     return True
 
 
@@ -292,6 +294,9 @@ async def _handle_audio(bot_app: "TelegramBotApp", message: Message, user_id: in
     )
     stored = await save_upload("voice", filename, mime, data)
     caption = (message.caption or "").strip()
+    ids = await send_initial_status(
+        bot_app.gateway, message.chat.id, "voice", preview=caption or None
+    )
     await _add_capture(
         bot_app,
         user_id,
@@ -303,10 +308,9 @@ async def _handle_audio(bot_app: "TelegramBotApp", message: Message, user_id: in
                 "filename": filename,
             },
             "caption": caption,
+            **status_fields(ids),
         },
     )
-    preview = f": {esc(caption[:120])}" if caption else ""
-    await _send(bot_app, message.chat.id, f"Принял {bold('голос')} в очередь{preview}.")
     return True
 
 
@@ -325,11 +329,14 @@ async def _handle_text(
     if urls:
         video_url = next((url for url in urls if is_video_url(url)), None)
         if video_url:
-            await _add_capture(bot_app, user_id, "video", {"url": video_url, "text": text})
-            await _send(
+            ids = await send_initial_status(
+                bot_app.gateway, message.chat.id, "video", preview=video_url
+            )
+            await _add_capture(
                 bot_app,
-                message.chat.id,
-                f"Принял {bold('видео-ссылку')} в очередь: {esc(video_url[:120])}.",
+                user_id,
+                "video",
+                {"url": video_url, "text": text, **status_fields(ids)},
             )
             return
         try:
@@ -345,19 +352,22 @@ async def _handle_text(
                 "Пришлите другую ссылку или /cancel.",
             )
             return
-        await _add_capture(bot_app, user_id, "link", {"url": safe_url, "text": text})
-        await _send(
+        ids = await send_initial_status(
+            bot_app.gateway, message.chat.id, "link", preview=safe_url
+        )
+        await _add_capture(
             bot_app,
-            message.chat.id,
-            f"Принял {bold('ссылку')} в очередь: {esc(safe_url[:120])}.",
+            user_id,
+            "link",
+            {"url": safe_url, "text": text, **status_fields(ids)},
         )
         return
 
-    await _add_capture(bot_app, user_id, "text", {"text": text})
-    await _send(
-        bot_app,
-        message.chat.id,
-        f"Принял {bold('текст')} в очередь: {esc(text[:120])}.",
+    ids = await send_initial_status(
+        bot_app.gateway, message.chat.id, "text", preview=text
+    )
+    await _add_capture(
+        bot_app, user_id, "text", {"text": text, **status_fields(ids)}
     )
 
 
