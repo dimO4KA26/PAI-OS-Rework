@@ -4,6 +4,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai import AIRouter
@@ -27,6 +28,43 @@ from app.db.engine import create_engine, create_session_factory, ensure_database
 from app.workers.manager import WorkerManager
 
 logger = logging.getLogger(__name__)
+
+_CORS_HEADERS = [
+    "Content-Type",
+    "Authorization",
+    "X-Telegram-Init-Data",
+    "X-Telegram-InitData",
+    "X-Init-Data",
+    "Telegram-Init-Data",
+]
+_CORS_METHODS = ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
+_DEV_CORS_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-z0-9-]+\.e2b\.app$"
+
+
+def _cors_options(settings: Settings) -> dict[str, object]:
+    origins: list[str] = []
+    if settings.public_base_url:
+        base = settings.public_base_url.strip().rstrip("/")
+        if base:
+            origins.append(base)
+    if settings.cors_origins:
+        for raw in settings.cors_origins.split(","):
+            cleaned = raw.strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    allow_origin_regex: str | None = None
+    if settings.app_env.lower() == "development":
+        for dev_origin in ("http://localhost:5173", "http://127.0.0.1:5173", "https://web.telegram.org"):
+            if dev_origin not in origins:
+                origins.append(dev_origin)
+        allow_origin_regex = _DEV_CORS_ORIGIN_REGEX
+    return {
+        "allow_origins": origins,
+        "allow_origin_regex": allow_origin_regex,
+        "allow_credentials": False,
+        "allow_methods": _CORS_METHODS,
+        "allow_headers": _CORS_HEADERS,
+    }
 
 
 def create_app(
@@ -80,6 +118,7 @@ def create_app(
                 await engine.dispose()
 
     application = FastAPI(title="Personal AI OS", lifespan=lifespan)
+    application.add_middleware(CORSMiddleware, **_cors_options(settings))
     application.state.settings = settings
     application.state.bot = None
     if session_factory is not None:
