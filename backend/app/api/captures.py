@@ -168,7 +168,7 @@ async def upload_capture(
     file: Annotated[UploadFile, File()],
     caption: Annotated[str | None, Form()] = None,
     text: Annotated[str | None, Form()] = None,
-    principal: Principal = Depends(require_owner_tg),
+    principal: Principal = Depends(require_owner_or_device),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     data = await file.read(MAX_UPLOAD_BYTES[kind] + 1)

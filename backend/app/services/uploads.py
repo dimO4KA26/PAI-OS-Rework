@@ -22,6 +22,7 @@ ALLOWED_MIME: dict[str, dict[str, str]] = {
         "audio/ogg": ".ogg",
         "audio/mpeg": ".mp3",
         "audio/mp4": ".m4a",
+        "audio/m4a": ".m4a",
         "audio/x-m4a": ".m4a",
         "audio/wav": ".wav",
         "audio/x-wav": ".wav",
@@ -68,11 +69,26 @@ def normalize_mime(content_type: str | None) -> str:
     return (content_type or "").split(";", 1)[0].strip().lower()
 
 
+def mime_from_suffix(kind: str, filename: str | None) -> str:
+    """Infer the MIME type from the file name when the client sent none.
+
+    iPhone Shortcuts can upload a voice memo as `Запись.m4a` with an empty
+    Content-Type header; the extension is then the only hint we get.
+    """
+    suffix = Path(filename).suffix.lower() if filename else ""
+    if not suffix:
+        return ""
+    for mime, extension in ALLOWED_MIME.get(kind, {}).items():
+        if extension == suffix:
+            return mime
+    return ""
+
+
 def validate_upload(kind: str, filename: str | None, content_type: str | None) -> tuple[str, str]:
     if kind not in ALLOWED_MIME:
         raise UploadError("Unknown upload kind")
     check_filename(filename)
-    mime = normalize_mime(content_type)
+    mime = normalize_mime(content_type) or mime_from_suffix(kind, filename)
     extension = ALLOWED_MIME[kind].get(mime)
     if extension is None:
         raise UnsupportedUploadError("Unsupported file type")
