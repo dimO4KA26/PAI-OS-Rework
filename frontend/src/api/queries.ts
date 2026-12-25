@@ -1,7 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from './endpoints'
 import { isAuthError } from './client'
-import type { BaseCategory, TaskTab, TodaySummaryOut } from './types'
+import type {
+  BaseCategory,
+  ExerciseCreateInput,
+  ExerciseOut,
+  HabitCreateInput,
+  TaskTab,
+  TodaySummaryOut,
+  WorkoutSessionCreateInput,
+  WorkoutSessionOut,
+} from './types'
 
 export const queryKeys = {
   health: ['health'] as const,
@@ -16,6 +25,7 @@ export const queryKeys = {
   allEntries: ['entries'] as const,
   captures: ['captures'] as const,
   workouts: ['workouts', 'sessions'] as const,
+  exercises: ['workouts', 'exercises'] as const,
   habits: ['habits'] as const,
   habitList: ['habits', 'list'] as const,
   habitCalendar: (month: string) => ['habits', 'calendar', month] as const,
@@ -93,6 +103,16 @@ export function useWorkoutSessionsQuery() {
   })
 }
 
+export function useExercisesQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.exercises,
+    queryFn: ({ signal }) => api.listExercises(signal),
+    staleTime: 60_000,
+    enabled,
+    retry: defaultRetry,
+  })
+}
+
 export function useHabitsQuery() {
   return useQuery({
     queryKey: queryKeys.habitList,
@@ -162,6 +182,50 @@ export function useToggleHabitMutation() {
         queryClient.invalidateQueries({ queryKey: queryKeys.today }),
         queryClient.invalidateQueries({ queryKey: queryKeys.habits }),
       ])
+    },
+  })
+}
+
+/** POST /habits, then refresh the habit list, the calendar heatmap and «Сегодня». */
+export function useCreateHabitMutation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: HabitCreateInput) => api.createHabit(payload),
+    onSuccess: async () => {
+      await Promise.all([
+        // ['habits'] is the prefix of the list, calendar and notes keys.
+        queryClient.invalidateQueries({ queryKey: queryKeys.habits }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.today }),
+      ])
+    },
+  })
+}
+
+/** POST /workouts/exercises; the new exercise is usable in the form right away. */
+export function useCreateExerciseMutation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: ExerciseCreateInput) => api.createExercise(payload),
+    onSuccess: async (created: ExerciseOut) => {
+      queryClient.setQueryData<ExerciseOut[]>(queryKeys.exercises, (current) =>
+        current && !current.some((item) => item.id === created.id) ? [...current, created] : current,
+      )
+      await queryClient.invalidateQueries({ queryKey: queryKeys.exercises })
+    },
+  })
+}
+
+/** POST /workouts/sessions, then reload the real session list. */
+export function useCreateWorkoutSessionMutation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: WorkoutSessionCreateInput) => api.createWorkoutSession(payload),
+    onSuccess: async (created: WorkoutSessionOut) => {
+      // Show the saved session at once, then confirm it with a real refetch.
+      queryClient.setQueryData<WorkoutSessionOut[]>(queryKeys.workouts, (current) =>
+        current ? [created, ...current.filter((item) => item.id !== created.id)] : current,
+      )
+      await queryClient.invalidateQueries({ queryKey: queryKeys.workouts })
     },
   })
 }

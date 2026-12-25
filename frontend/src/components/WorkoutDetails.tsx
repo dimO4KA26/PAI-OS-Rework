@@ -6,18 +6,35 @@ import type { WorkoutSessionOut } from '../api/types'
 import { triggerHaptic } from '../api/telegram'
 import { EmptyState } from './EmptyState'
 import { ErrorState } from './ErrorState'
+import { AddButton } from './FormControls'
 import { SkeletonBlock } from './LoadingSkeleton'
+import { WorkoutForm } from './WorkoutForm'
+import { useStoredWorkoutDraft } from '../hooks/useWorkoutDraft'
 import { getLatestWorkout } from '../lib/progress'
+import { countDraftSets, isWorkoutDraftDirty } from '../lib/progressForms'
 import { formatDurationRu } from '../lib/screentime'
-import { formatTodayHeadingRu } from '../lib/time'
+import { formatTodayHeadingRu, localDateIsoInTimeZone } from '../lib/time'
 import { cn } from '../lib/cn'
 
-export function WorkoutDetails() {
+export function WorkoutDetails({ startCreating = false }: { startCreating?: boolean }) {
   const query = useWorkoutSessionsQuery()
   const [selectedId, setSelectedId] = useState<number | null>(null)
+  const [creating, setCreating] = useState(startCreating)
+  const storedDraft = useStoredWorkoutDraft()
+  const today = localDateIsoInTimeZone()
   const sessions = query.data ?? []
   const latest = getLatestWorkout(sessions)
   const selected = sessions.find((session) => session.id === selectedId) ?? latest
+  const hasDraft = storedDraft !== null && isWorkoutDraftDirty(storedDraft, today)
+  const draftSets = storedDraft ? countDraftSets(storedDraft) : 0
+
+  const openForm = () => {
+    triggerHaptic('selection')
+    setCreating(true)
+  }
+  const addButton = (
+    <AddButton onClick={openForm}>{hasDraft ? 'Продолжить черновик' : 'Добавить тренировку'}</AddButton>
+  )
 
   if (query.isPending) {
     return (
@@ -31,11 +48,52 @@ export function WorkoutDetails() {
   if (query.isError) {
     return <ErrorState error={query.error} onRetry={() => void query.refetch()} isRetrying={query.isFetching} />
   }
+  if (creating) {
+    return (
+      <WorkoutForm
+        today={today}
+        onMinimize={() => setCreating(false)}
+        onSaved={(session) => {
+          setSelectedId(session.id)
+          setCreating(false)
+        }}
+      />
+    )
+  }
   if (!selected) {
-    return <EmptyState icon={Dumbbell} title="Тренировок пока нет" description="Сессии и подходы появятся здесь после сохранения тренировки." />
+    return (
+      <EmptyState
+        icon={Dumbbell}
+        title="Тренировок пока нет"
+        description="Запишите первую тренировку — упражнения, подходы и вес."
+        action={addButton}
+      />
+    )
   }
 
-  return <WorkoutSessionDetails key={selected.id} session={selected} sessions={sessions} selectedId={selected.id} onSelect={setSelectedId} />
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs leading-relaxed text-[#9CA3AF]">
+          {hasDraft ? (
+            <>
+              Есть несохранённый черновик
+              {draftSets > 0 && (
+                <>
+                  {' · подходов: '}
+                  <span className="num text-[#F3F4F6]">{draftSets}</span>
+                </>
+              )}
+            </>
+          ) : (
+            'Сохранённые тренировки'
+          )}
+        </p>
+        {addButton}
+      </div>
+      <WorkoutSessionDetails key={selected.id} session={selected} sessions={sessions} selectedId={selected.id} onSelect={setSelectedId} />
+    </div>
+  )
 }
 
 function WorkoutSessionDetails({

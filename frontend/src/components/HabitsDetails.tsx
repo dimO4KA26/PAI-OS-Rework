@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Check, Flame, NotebookPen } from 'lucide-react'
 import { getReadableErrorMessage } from '../api/client'
 import { useHabitsQuery, useHabitNotesQuery, useToggleHabitMutation } from '../api/queries'
@@ -8,10 +9,13 @@ import { localDateIsoInTimeZone, formatDateShortRu } from '../lib/time'
 import { cn } from '../lib/cn'
 import { EmptyState } from './EmptyState'
 import { ErrorState } from './ErrorState'
+import { AddButton } from './FormControls'
+import { HabitForm } from './HabitForm'
 import { SkeletonBlock } from './LoadingSkeleton'
 
-export function HabitsDetails() {
+export function HabitsDetails({ startCreating = false }: { startCreating?: boolean }) {
   const query = useHabitsQuery()
+  const [creating, setCreating] = useState(startCreating)
   const toggleMutation = useToggleHabitMutation()
   const { showToast } = useToast()
   const today = localDateIsoInTimeZone()
@@ -38,13 +42,33 @@ export function HabitsDetails() {
   if (query.isError) {
     return <ErrorState error={query.error} onRetry={() => void query.refetch()} isRetrying={query.isFetching} />
   }
+  const openForm = () => {
+    triggerHaptic('selection')
+    setCreating(true)
+  }
+  const form = creating ? <HabitForm onDone={() => setCreating(false)} onCancel={() => setCreating(false)} /> : null
+
   if (!query.data || query.data.length === 0) {
-    return <EmptyState icon={Flame} title="Привычек пока нет" description="Создайте привычку в backend, чтобы увидеть серию и заметки." />
+    return (
+      form ?? (
+        <EmptyState
+          icon={Flame}
+          title="Привычек пока нет"
+          description="Добавьте первую привычку — здесь появятся серия, отметки и заметки."
+          action={<AddButton onClick={openForm}>Добавить привычку</AddButton>}
+        />
+      )
+    )
   }
 
   return (
     <div className="space-y-3">
-      <p className="text-xs leading-relaxed text-[#9CA3AF]">Статус за сегодня и заметки загружены из API привычек.</p>
+      {form ?? (
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-xs leading-relaxed text-[#9CA3AF]">Отмечайте выполнение за сегодня.</p>
+          <AddButton onClick={openForm}>Привычка</AddButton>
+        </div>
+      )}
       {query.data.map((habit) => (
         <section key={habit.id} className="rounded-2xl border border-[#232832] bg-[#0D0F12] p-3.5">
           <div className="flex items-start gap-3">
