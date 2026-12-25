@@ -1,7 +1,7 @@
 [Unit]
 Description=Personal AI OS backend (FastAPI + capture/video workers)
 After=network.target pai-os-egress.service
-Wants=pai-os-egress.service
+Requires=pai-os-egress.service
 
 [Service]
 Type=simple
@@ -13,6 +13,9 @@ Environment=APP_ENV=production
 Environment=DATABASE_URL=sqlite+aiosqlite:////opt/pai-os/data/pai-os.db
 Environment=BACKUP_DIR=/opt/pai-os/backups
 Environment=VIDEO_TEMP_DIR=/opt/pai-os/data/tmp/video
+# Fail-closed: без таблицы egress-правил backend не стартует.
+# '+' — проверка выполняется от root, а сам uvicorn остаётся от пользователя pai.
+ExecStartPre=+/bin/sh -c 'nft list table inet pai_egress >/dev/null'
 # Без --reload, один воркер, доверяем X-Forwarded-* только от локального Caddy.
 ExecStart=/opt/pai-os/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
 Restart=always

@@ -56,6 +56,9 @@ fi
 log "Создаём каталоги и права..."
 mkdir -p "$APP_DIR/backend" "$APP_DIR/infra" "$DATA_DIR" "$BACKUP_DIR" "$LOG_DIR" \
   /var/www/pai-os/frontend "$ENV_DIR"
+# venv создаём заранее с владельцем APP_USER, чтобы первый
+# `sudo -u pai python3 -m venv` в deploy.sh не упал с PermissionError.
+install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR/venv"
 chown -R "$APP_USER:$APP_USER" "$DATA_DIR" "$BACKUP_DIR" "$LOG_DIR"
 chmod 750 "$DATA_DIR" "$BACKUP_DIR"
 
@@ -97,6 +100,10 @@ systemctl daemon-reload
 if ! PAI_DOMAIN="$DOMAIN" PAI_ACME_EMAIL="$EMAIL" caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
   die "Caddyfile не прошёл проверку: caddy validate --config /etc/caddy/Caddyfile"
 fi
+log "Включаем и перезапускаем Caddy (подхватываем drop-in с переменными)..."
+systemctl enable caddy >/dev/null
+systemctl restart caddy
+systemctl is-active --quiet caddy || die "Caddy не активен после restart"
 
 log "Настраиваем UFW (22, 80, 443)..."
 ufw allow 22/tcp >/dev/null
@@ -116,8 +123,10 @@ install -m 0755 "$SCRIPT_DIR/backup.sh" "$APP_DIR/infra/backup.sh"
 install -m 0755 "$SCRIPT_DIR/restore.sh" "$APP_DIR/infra/restore.sh"
 install -m 0755 "$SCRIPT_DIR/egress-rules.sh" "$APP_DIR/infra/egress-rules.sh"
 systemctl daemon-reload
+systemctl enable pai-os-backend.service >/dev/null
 systemctl enable pai-os-healthcheck.timer >/dev/null
-systemctl enable pai-os-backup.timer >/dev/null
+# healthcheck запускаем --now только в deploy.sh, когда backend.env уже заполнен.
+systemctl enable --now pai-os-backup.timer >/dev/null
 systemctl enable pai-os-egress.service >/dev/null
 
 log "Ставим egress-фильтр (nftables) для пользователя $APP_USER..."

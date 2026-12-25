@@ -60,7 +60,7 @@ ssh_run 'sudo -n bash -s' "$REMOTE_APP" "$REMOTE_DIST" "$SERVICE" "$DEPLOY_USER"
 set -euo pipefail
 REMOTE_APP="$1"; REMOTE_DIST="$2"; SERVICE="$3"; DEPLOY_USER="$4"
 
-install -d -o pai -g pai "$REMOTE_APP/data" "$REMOTE_APP/backups" "$REMOTE_DIST"
+install -d -o pai -g pai "$REMOTE_APP/data" "$REMOTE_APP/backups" "$REMOTE_DIST" "$REMOTE_APP/venv"
 chown -R "$DEPLOY_USER:$DEPLOY_USER" "$REMOTE_APP/backend"
 chmod -R a+rX "$REMOTE_DIST"
 
@@ -75,6 +75,10 @@ sudo -u pai env DATABASE_URL="sqlite+aiosqlite:////$REMOTE_APP/data/pai-os.db" \
   "$REMOTE_APP/venv/bin/alembic" -c alembic.ini upgrade head
 
 systemctl restart "$SERVICE"
+# Автозапуск и таймеры: backend — всегда, healthcheck/backup --now после первого
+# успешного старта (healthcheck не должен спамить рестартами до заполнения backend.env).
+systemctl enable "$SERVICE"
+systemctl enable --now pai-os-healthcheck.timer pai-os-backup.timer
 for _ in $(seq 1 15); do
   if curl -fsS http://127.0.0.1:8000/api/health; then
     exit 0
