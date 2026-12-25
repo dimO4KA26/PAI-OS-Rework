@@ -24,7 +24,7 @@ import {
   type HeatmapCell,
 } from '../lib/progress'
 import { extractDeviceSplit, formatDurationRu } from '../lib/screentime'
-import { addCalendarDaysIso, formatDateShortRu, localDateIsoInTimeZone } from '../lib/time'
+import { formatDateShortRu, localDateIsoInTimeZone, previousMonthIso } from '../lib/time'
 import { cn } from '../lib/cn'
 
 type ProgressDetail = 'workout' | 'habits' | 'calendar' | 'screenTime'
@@ -39,7 +39,7 @@ const DETAIL_TITLES: Record<ProgressDetail, string> = {
 export function ProgressScreen() {
   const today = localDateIsoInTimeZone()
   const currentMonth = today.slice(0, 7)
-  const previousMonth = addCalendarDaysIso(today, -1).slice(0, 7)
+  const previousMonth = previousMonthIso(today)
   const workoutsQuery = useWorkoutSessionsQuery()
   const habitsQuery = useHabitsQuery()
   const currentCalendarQuery = useHabitCalendarQuery(currentMonth)

@@ -5,6 +5,7 @@ import {
   formatTimeRu,
   formatTodayHeadingRu,
   localDateIsoInTimeZone,
+  previousMonthIso,
 } from '../lib/time'
 
 describe('Europe/Chisinau time formatting', () => {
@@ -68,5 +69,15 @@ describe('Europe/Chisinau time formatting', () => {
     expect(buildQuickDueIso('plus7', winterNow)).toBe('2027-01-01T08:00:00.000Z')
     // Custom date
     expect(buildQuickDueIso('date:2026-12-31', winterNow)).toBe('2026-12-31T08:00:00.000Z')
+  })
+})
+
+describe('previousMonthIso', () => {
+  it.each([
+    ['2026-12-25', '2026-11'],
+    ['2026-12-01', '2026-11'],
+    ['2026-01-15', '2025-12'],
+  ])('returns the previous month for %s', (date, expected) => {
+    expect(previousMonthIso(date)).toBe(expected)
   })
 })
