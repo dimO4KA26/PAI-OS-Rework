@@ -1,4 +1,4 @@
-import { isApiError } from '../api/client'
+import { getReadableErrorMessage, isApiError } from '../api/client'
 
 const VIDEO_HOSTS = [
   'tiktok.com',
@@ -105,6 +105,7 @@ export function getCaptureErrorMessage(error: unknown): string {
   if (detail?.includes('text is required')) return 'Введите текст'
   if (detail?.includes('URL is required')) return 'Введите ссылку'
   if (detail?.includes('URL is not allowed')) return 'Сервер не разрешил этот адрес. Проверьте ссылку.'
+  if (isApiError(error)) return getReadableErrorMessage(error)
   if (error instanceof Error && error.message.trim()) return error.message
   return 'Не удалось сохранить запись. Попробуйте ещё раз'
 }

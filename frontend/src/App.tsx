@@ -3,7 +3,7 @@ import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { initTelegramWebApp, isInsideTelegramWebApp } from './api/telegram'
 import { BottomNav, type NavTab } from './components/BottomNav'
-import { PlaceholderSheet } from './components/PlaceholderSheet'
+import { CaptureSheet } from './components/CaptureSheet'
 import { ToastBar } from './components/ToastBar'
 import { ToastProvider } from './context/ToastContext'
 import { BaseScreen } from './screens/BaseScreen'
@@ -62,11 +62,7 @@ export function AppShell() {
 
       <ToastBar />
 
-      <PlaceholderSheet
-        open={plusOpen}
-        onClose={() => setPlusOpen(false)}
-        onGoToPlan={() => setActiveTab('plan')}
-      />
+      <CaptureSheet open={plusOpen} onClose={() => setPlusOpen(false)} />
     </div>
   )
 }
