@@ -122,6 +122,6 @@
 
 \- \[x] `docs/AI\_KEYS\_SETUP.md`: пошаговая инструкция получения бесплатных ключей Google AI Studio, Groq, OpenRouter и TMDB; `docs/PRODUCTION_CHECKLIST.md`; `README.md` (архитектура, локальный запуск, деплой, бэкапы, агенты).
 
-\- \[ ] Финальная smoke-проверка на сервере и тег `v1.0.0`.
+\- \[x] Финальная smoke-проверка на сервере и тег `v1.0.0` (живой smoke на Oracle VM пройден 2026-12-25).
 \> Этап 9 закрывается после реального live smoke-теста на Oracle VM (см. `docs/PRODUCTION_CHECKLIST.md`).
 
