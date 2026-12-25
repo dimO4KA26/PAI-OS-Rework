@@ -7,10 +7,17 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import Principal, get_app_settings, get_session, require_owner_tg
+from app.api.deps import (
+    Principal,
+    get_ai_router,
+    get_app_settings,
+    get_session,
+    require_owner_tg,
+)
 from app.core.config import Settings
 from app.core.time import to_utc
 from app.db.models import DueSource
+from app.services.captures import parse_due_at_from_text
 from app.services.tasks import TaskNotFoundError, TaskService
 
 router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
@@ -35,6 +42,7 @@ class TaskCreate(BaseModel):
     description: str | None = None
     due_at: datetime | None = None
     due_source: DueSource | None = None
+    auto_parse_due: bool = False
 
     @field_validator("title", mode="before")
     @classmethod
@@ -102,14 +110,26 @@ async def create_task(
     principal: Principal = Depends(require_owner_tg),
     session: AsyncSession = Depends(get_session),
     settings: Settings = Depends(get_app_settings),
+    ai_router=Depends(get_ai_router),
 ):
     try:
+        title = payload.title.strip()
+        due_at = payload.due_at
+        due_source = payload.due_source.value if payload.due_source else None
+        if due_at is None and payload.auto_parse_due:
+            # Best-effort AI deadline parse reusing the exact capture
+            # classification logic. No date (or AI unavailable) -> the task
+            # is saved without a deadline, never failing the creation.
+            parsed = await parse_due_at_from_text(ai_router, title)
+            if parsed is not None:
+                due_at = parsed
+                due_source = DueSource.ai.value
         return await _service(session, settings).create_task(
             principal.user_id,
-            payload.title.strip(),
+            title,
             description=payload.description,
-            due_at=to_utc(payload.due_at) if payload.due_at else None,
-            due_source=payload.due_source.value if payload.due_source else None,
+            due_at=to_utc(due_at) if due_at else None,
+            due_source=due_source,
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  captureSuccessMessage,
   isSupportedVideoUrl,
   validateCaptureLink,
   validateUploadFile,
@@ -26,5 +27,17 @@ describe('capture validation', () => {
     expect(validateUploadFile('voice', voice)).toBeNull()
     expect(validateUploadFile('photo', { ...photo, type: 'application/pdf' })).toContain('JPEG')
     expect(validateUploadFile('voice', { ...voice, size: 16 * 1024 * 1024 })).toContain('15 МБ')
+  })
+})
+
+
+describe('captureSuccessMessage', () => {
+  it('maps the resolved capture source to a Russian toast', () => {
+    expect(captureSuccessMessage('video')).toBe('Видео отправлено на обработку')
+    expect(captureSuccessMessage('link')).toBe('Ссылка сохранена')
+    expect(captureSuccessMessage('photo')).toBe('Фото отправлено на обработку')
+    expect(captureSuccessMessage('voice')).toBe('Голос отправлен на транскрипцию')
+    expect(captureSuccessMessage('text')).toBe('Запись отправлена на обработку')
+    expect(captureSuccessMessage('anything-else')).toBe('Запись отправлена на обработку')
   })
 })

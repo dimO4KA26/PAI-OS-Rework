@@ -1,6 +1,5 @@
 """aiogram 3 handlers: commands and incoming media/text routing."""
 
-import re
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -18,6 +17,7 @@ from app.db.repositories import (
     DeviceRepository,
     UserRepository,
 )
+from app.services.text_urls import extract_urls
 from app.services.today_summary import TodaySummaryService
 from app.services.uploads import (
     ALLOWED_MIME,
@@ -34,19 +34,9 @@ from .formatting import bold, code, esc, format_duration
 if TYPE_CHECKING:
     from app.bot.app import TelegramBotApp
 
-URL_RE = re.compile(r"https?://[^\s<>\"'\x00]+", re.IGNORECASE)
-TRAILING_PUNCTUATION = ".,!?;:)]}\"'»"
 # The video platform whitelist lives in app.services.video_platforms and is
 # shared with the captures API; do not redefine hosts here.
-
-
-def extract_urls(text: str) -> list[str]:
-    result: list[str] = []
-    for match in URL_RE.findall(text or ""):
-        url = match.rstrip(TRAILING_PUNCTUATION)
-        if url and url not in result:
-            result.append(url)
-    return result
+# extract_urls lives in app.services.text_urls (shared with the captures API).
 
 
 def is_video_url(url: str) -> bool:

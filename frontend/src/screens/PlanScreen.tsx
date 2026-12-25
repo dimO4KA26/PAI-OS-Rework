@@ -4,7 +4,7 @@ import { Calendar, Inbox, Plus, X } from 'lucide-react'
 import { getReadableErrorMessage } from '../api/client'
 import { triggerHaptic } from '../api/telegram'
 import { useTasksQuery } from '../api/queries'
-import type { DueSource, TaskOut, TaskTab } from '../api/types'
+import type { TaskCreateInput, TaskOut, TaskTab } from '../api/types'
 import { EmptyState } from '../components/EmptyState'
 import { ErrorState } from '../components/ErrorState'
 import { PlanListSkeleton } from '../components/LoadingSkeleton'
@@ -75,21 +75,25 @@ export function PlanScreen() {
     setSubmitting(true)
     setFormError(null)
 
-    let duePreset: QuickDuePreset = 'today'
-    if (dueChoice === 'none') duePreset = 'none'
-    else if (dueChoice === 'today') duePreset = 'today'
-    else if (dueChoice === 'tomorrow') duePreset = 'tomorrow'
-    else if (dueChoice === 'custom') duePreset = `date:${customDate}`
-
-    const dueAtIso = buildQuickDueIso(duePreset)
-    const dueSource: DueSource = 'manual'
+    // No deadline chosen manually -> let the backend auto-detect a deadline
+    // from the text; explicit choices win and are saved as-is.
+    let input: TaskCreateInput
+    if (dueChoice === 'none') {
+      input = { title: cleaned, auto_parse_due: true }
+    } else {
+      let duePreset: QuickDuePreset = 'today'
+      if (dueChoice === 'today') duePreset = 'today'
+      else if (dueChoice === 'tomorrow') duePreset = 'tomorrow'
+      else if (dueChoice === 'custom') duePreset = `date:${customDate}`
+      input = {
+        title: cleaned,
+        due_at: buildQuickDueIso(duePreset),
+        due_source: 'manual',
+      }
+    }
 
     try {
-      await handleCreateTask({
-        title: cleaned,
-        due_at: dueAtIso,
-        due_source: dueSource,
-      })
+      await handleCreateTask(input)
       setTitle('')
       setShowDatePicker(false)
     } catch (err) {
@@ -187,6 +191,12 @@ export function PlanScreen() {
             <span className="num">{dueChoice === 'custom' ? customDate : 'Дата'}</span>
           </button>
         </div>
+
+        {dueChoice === 'none' && (
+          <p className="mt-2 text-[11px] leading-relaxed text-[#6B7280]">
+            Без даты сверху срок задачи определится из текста — например «позвонить маме через минуту».
+          </p>
+        )}
 
         {showDatePicker && (
           <div className="mt-2 flex items-center gap-2 rounded-xl border border-[#232832] bg-[#0D0F12] px-2.5 py-2">

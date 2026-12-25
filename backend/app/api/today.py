@@ -2,30 +2,16 @@
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.router import AIRouter
-from app.api.deps import Principal, get_app_settings, get_session, require_owner_tg
+from app.api.deps import Principal, get_ai_router, get_app_settings, get_session, require_owner_tg
 from app.api.tasks import TaskOut
 from app.core.config import Settings
 from app.services.today_summary import TodaySummaryService
 
 router = APIRouter(prefix="/api/v1/today", tags=["today"])
-
-
-async def get_ai_router(request: Request, settings: Settings = Depends(get_app_settings)):
-    """Return the app AI router; build (and close) a temporary one in tests."""
-    router_obj = getattr(request.app.state, "ai_router", None)
-    if router_obj is not None:
-        yield router_obj
-        return
-    temporary = AIRouter(settings)
-    try:
-        yield temporary
-    finally:
-        await temporary.aclose()
 
 
 class ScreenTimeToday(BaseModel):

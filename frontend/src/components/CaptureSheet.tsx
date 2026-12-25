@@ -1,13 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { motion } from 'framer-motion'
 import {
   FileImage,
-  Link2,
   LoaderCircle,
   Mic,
-  NotebookPen,
   Square,
-  Type,
   Upload,
 } from 'lucide-react'
 import { api } from '../api/endpoints'
@@ -15,29 +11,20 @@ import { useInvalidateCaptureQueries } from '../api/queries'
 import { triggerHaptic } from '../api/telegram'
 import { useToast } from '../context/useToast'
 import {
+  captureSuccessMessage,
   formatFileSize,
   getCaptureErrorMessage,
-  validateCaptureLink,
   validateUploadFile,
 } from '../lib/capture'
 import { cn } from '../lib/cn'
 import { BottomSheet } from './BottomSheet'
 
-type CaptureMode = 'text' | 'link' | 'photo' | 'voice'
-type TextKind = 'task' | 'note'
-type LinkKind = 'link' | 'video'
+type CaptureMode = 'text' | 'photo' | 'voice'
 
 interface CaptureSheetProps {
   open: boolean
   onClose: () => void
 }
-
-const MODES: ReadonlyArray<{ id: CaptureMode; label: string; icon: typeof Type }> = [
-  { id: 'text', label: 'Текст', icon: Type },
-  { id: 'link', label: 'Ссылка', icon: Link2 },
-  { id: 'photo', label: 'Фото', icon: FileImage },
-  { id: 'voice', label: 'Голос', icon: Mic },
-]
 
 function audioFile(blob: Blob): File {
   const mime = blob.type.split(';', 1)[0].toLowerCase()
@@ -63,10 +50,7 @@ function formatRecordingTime(seconds: number): string {
 
 export function CaptureSheet({ open, onClose }: CaptureSheetProps) {
   const [mode, setMode] = useState<CaptureMode>('text')
-  const [textKind, setTextKind] = useState<TextKind>('task')
-  const [linkKind, setLinkKind] = useState<LinkKind>('link')
   const [text, setText] = useState('')
-  const [link, setLink] = useState('')
   const [caption, setCaption] = useState('')
   const [photo, setPhoto] = useState<File | null>(null)
   const [audio, setAudio] = useState<Blob | null>(null)
@@ -104,10 +88,7 @@ export function CaptureSheet({ open, onClose }: CaptureSheetProps) {
     if (open) return
     releaseRecorder()
     setMode('text')
-    setTextKind('task')
-    setLinkKind('link')
     setText('')
-    setLink('')
     setCaption('')
     setPhoto(null)
     setAudio(null)
@@ -132,12 +113,22 @@ export function CaptureSheet({ open, onClose }: CaptureSheetProps) {
     if (!submitting) onClose()
   }
 
-  const selectMode = (nextMode: CaptureMode) => {
-    if (submitting || nextMode === mode) return
+  const toggleMediaMode = (nextMode: 'photo' | 'voice') => {
+    if (submitting) return
+    if (mode === nextMode) {
+      // Back to the single smart text field
+      if (nextMode === 'voice') cancelRecording()
+      else setPhoto(null)
+      setMode('text')
+      setCaption('')
+      setFormError(null)
+      return
+    }
     if (mode === 'voice') cancelRecording()
     setMode(nextMode)
     setCaption('')
     setFormError(null)
+    if (nextMode !== 'photo') setPhoto(null)
   }
 
   const startRecording = async () => {
@@ -218,34 +209,18 @@ export function CaptureSheet({ open, onClose }: CaptureSheetProps) {
       if (mode === 'text') {
         const cleaned = text.trim()
         if (!cleaned) error = 'Введите текст'
-        else if (textKind === 'task' && cleaned.length > 512) {
-          error = 'Название задачи не должно быть длиннее 512 символов'
-        }
         if (!error) {
-          if (textKind === 'task') {
-            await api.createTask({ title: cleaned, due_source: 'manual' })
-            successMessage = 'Задача добавлена в «Чем заняться»'
-          } else {
-            await api.createCapture({ source: 'text', text: cleaned })
-            successMessage = 'Заметка отправлена на обработку'
-          }
-        }
-      } else if (mode === 'link') {
-        error = validateCaptureLink(link, linkKind)
-        if (!error) {
-          await api.createCapture({
-            source: linkKind,
-            url: link.trim(),
-            text: caption.trim() || null,
-          })
-          successMessage = linkKind === 'video' ? 'Видео отправлено на обработку' : 'Ссылка сохранена'
+          // One smart field: the backend auto-detects the kind of capture
+          // (video link → video, another link → link, otherwise text).
+          const created = await api.createCapture({ source: 'auto', text: cleaned })
+          successMessage = captureSuccessMessage(created.source)
         }
       } else {
         const file = mode === 'photo' ? photo : audio ? audioFile(audio) : null
         error = validateUploadFile(mode, file)
         if (!error && file) {
-          await api.uploadCapture(mode, file, caption)
-          successMessage = mode === 'photo' ? 'Фото отправлено на обработку' : 'Голос отправлен на транскрипцию'
+          const created = await api.uploadCapture(mode, file, caption)
+          successMessage = captureSuccessMessage(created.source)
         }
       }
 
@@ -272,196 +247,118 @@ export function CaptureSheet({ open, onClose }: CaptureSheetProps) {
       open={open}
       onClose={requestClose}
       title="Быстрое добавление"
-      description="Запись отправится на реальный backend"
+      description="Задача, ссылка или заметка — сервер определит, что это"
     >
-      <div
-        role="tablist"
-        aria-label="Режим быстрого добавления"
-        className="grid grid-cols-4 gap-1 rounded-2xl border border-[#232832] bg-[#0D0F12] p-1"
-      >
-        {MODES.map((item) => {
-          const Icon = item.icon
-          const active = mode === item.id
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              disabled={submitting}
-              onClick={() => selectMode(item.id)}
-              className={cn(
-                'relative flex items-center justify-center gap-1.5 rounded-xl px-1 py-2.5 text-xs font-medium transition-colors',
-                active ? 'text-[#0D0F12]' : 'text-[#9CA3AF] hover:text-[#F3F4F6]',
-              )}
-            >
-              {active && (
-                <motion.span
-                  layoutId="capture-mode-indicator"
-                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                  className="absolute inset-0 rounded-xl bg-[#34D399]"
+      <form onSubmit={(event) => void handleSubmit(event)} className="space-y-4">
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            {mode === 'text' && (
+              <>
+                <label className="sr-only" htmlFor="capture-text">
+                  Текст записи
+                </label>
+                <textarea
+                  id="capture-text"
+                  value={text}
+                  maxLength={20_000}
+                  disabled={submitting}
+                  onChange={(event) => {
+                    setText(event.target.value)
+                    setFormError(null)
+                  }}
+                  placeholder="Например: позвонить маме через минуту, ссылка на видео, заметка…"
+                  rows={3}
+                  className="w-full resize-none rounded-2xl border border-[#232832] bg-[#0D0F12] px-3.5 py-3 text-sm leading-relaxed text-[#F3F4F6] placeholder-[#9CA3AF] focus:border-[#34D399]"
                 />
-              )}
-              <Icon className="relative z-10 h-3.5 w-3.5" />
-              <span className="relative z-10">{item.label}</span>
-            </button>
-          )
-        })}
-      </div>
+              </>
+            )}
 
-      <form onSubmit={(event) => void handleSubmit(event)} className="mt-4 space-y-4">
-        {mode === 'text' && (
-          <div className="space-y-3">
-            <div className="flex gap-2">
-              <ChoiceButton
-                active={textKind === 'task'}
-                label="Задача"
-                icon={NotebookPen}
-                onClick={() => setTextKind('task')}
-              />
-              <ChoiceButton
-                active={textKind === 'note'}
-                label="Заметка"
-                icon={Type}
-                onClick={() => setTextKind('note')}
-              />
-            </div>
-            <label className="block text-xs font-medium text-[#9CA3AF]" htmlFor="capture-text">
-              {textKind === 'task' ? 'Что нужно сделать?' : 'Текст заметки'}
-            </label>
-            <textarea
-              id="capture-text"
-              value={text}
-              maxLength={textKind === 'task' ? 512 : 20_000}
-              disabled={submitting}
-              onChange={(event) => {
-                setText(event.target.value)
-                setFormError(null)
-              }}
-              placeholder={textKind === 'task' ? 'Например, подготовить отчёт' : 'Запишите мысль или идею…'}
-              rows={4}
-              className="w-full resize-none rounded-2xl border border-[#232832] bg-[#0D0F12] px-3.5 py-3 text-sm leading-relaxed text-[#F3F4F6] placeholder-[#9CA3AF] focus:border-[#34D399]"
-            />
-          </div>
-        )}
-
-        {mode === 'link' && (
-          <div className="space-y-3">
-            <div className="flex gap-2">
-              <ChoiceButton
-                active={linkKind === 'link'}
-                label="Обычная ссылка"
-                icon={Link2}
-                onClick={() => setLinkKind('link')}
-              />
-              <ChoiceButton
-                active={linkKind === 'video'}
-                label="Видео"
-                icon={Type}
-                onClick={() => setLinkKind('video')}
-              />
-            </div>
-            <label className="block text-xs font-medium text-[#9CA3AF]" htmlFor="capture-link">
-              Ссылка
-            </label>
-            <input
-              id="capture-link"
-              type="url"
-              inputMode="url"
-              value={link}
-              maxLength={2048}
-              disabled={submitting}
-              onChange={(event) => {
-                setLink(event.target.value)
-                setFormError(null)
-              }}
-              placeholder="https://…"
-              className="w-full rounded-2xl border border-[#232832] bg-[#0D0F12] px-3.5 py-3 text-sm text-[#F3F4F6] placeholder-[#9CA3AF] focus:border-[#34D399]"
-            />
-            <label className="block text-xs font-medium text-[#9CA3AF]" htmlFor="capture-link-caption">
-              Комментарий (необязательно)
-            </label>
-            <textarea
-              id="capture-link-caption"
-              value={caption}
-              maxLength={20_000}
-              disabled={submitting}
-              onChange={(event) => setCaption(event.target.value)}
-              placeholder="Почему сохраняете эту ссылку?"
-              rows={2}
-              className="w-full resize-none rounded-2xl border border-[#232832] bg-[#0D0F12] px-3.5 py-3 text-sm text-[#F3F4F6] placeholder-[#9CA3AF] focus:border-[#34D399]"
-            />
-          </div>
-        )}
-
-        {mode === 'photo' && (
-          <div className="space-y-3">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
-              disabled={submitting}
-              onChange={(event) => handlePhotoChange(event.target.files?.[0] ?? null)}
-              className="w-full rounded-2xl border border-[#232832] bg-[#0D0F12] px-3 py-3 text-xs text-[#9CA3AF] file:mr-3 file:rounded-xl file:border-0 file:bg-[#34D399]/15 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-[#34D399]"
-            />
-            {photo && (
-              <div className="flex items-center gap-3 rounded-2xl border border-[#34D399]/25 bg-[#34D399]/8 p-3">
-                <FileImage className="h-5 w-5 shrink-0 text-[#34D399]" />
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-[#F3F4F6]">{photo.name}</p>
-                  <p className="num mt-0.5 text-[11px] text-[#9CA3AF]">{formatFileSize(photo.size)}</p>
-                </div>
+            {mode === 'photo' && (
+              <div className="space-y-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
+                  disabled={submitting}
+                  onChange={(event) => handlePhotoChange(event.target.files?.[0] ?? null)}
+                  className="w-full rounded-2xl border border-[#232832] bg-[#0D0F12] px-3 py-3 text-xs text-[#9CA3AF] file:mr-3 file:rounded-xl file:border-0 file:bg-[#34D399]/15 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-[#34D399]"
+                />
+                {photo && (
+                  <div className="flex items-center gap-3 rounded-2xl border border-[#34D399]/25 bg-[#34D399]/8 p-3">
+                    <FileImage className="h-5 w-5 shrink-0 text-[#34D399]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#F3F4F6]">{photo.name}</p>
+                      <p className="num mt-0.5 text-[11px] text-[#9CA3AF]">{formatFileSize(photo.size)}</p>
+                    </div>
+                  </div>
+                )}
+                <CaptionInput
+                  id="capture-photo-caption"
+                  value={caption}
+                  disabled={submitting}
+                  onChange={setCaption}
+                />
               </div>
             )}
-            <CaptionInput
-              id="capture-photo-caption"
-              value={caption}
-              disabled={submitting}
-              onChange={setCaption}
-            />
-          </div>
-        )}
 
-        {mode === 'voice' && (
-          <div className="space-y-3">
-            <div className="rounded-2xl border border-[#232832] bg-[#0D0F12] p-4 text-center">
-              <span className={cn('mx-auto flex h-12 w-12 items-center justify-center rounded-2xl', recording ? 'bg-[#F87171]/15 text-[#F87171]' : 'bg-[#34D399]/12 text-[#34D399]')}>
-                <Mic className={cn('h-5 w-5', recording && 'animate-pulse')} />
-              </span>
-              <p className="mt-3 text-sm font-semibold text-[#F3F4F6]">
-                {recording ? 'Идёт запись…' : audio ? 'Голос готов к отправке' : 'Запишите голос'
-                }
-              </p>
-              <p className="num mt-1 text-xs text-[#9CA3AF]">
-                {recording || audio ? formatRecordingTime(recordSeconds) : 'Микрофон используется только после вашего нажатия'}
-              </p>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => {
-                  if (recording) stopRecording()
-                  else if (audio) cancelRecording()
-                  else void startRecording()
-                }}
-                className={cn(
-                  'mt-4 inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-50',
-                  recording
-                    ? 'bg-[#F87171]/15 text-[#F87171]'
-                    : 'bg-[#34D399]/15 text-[#34D399] hover:bg-[#34D399]/25',
-                )}
-              >
-                {recording ? <Square className="h-3.5 w-3.5" /> : audio ? <Upload className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                {recording ? 'Остановить' : audio ? 'Перезаписать' : 'Начать запись'}
-              </button>
-            </div>
-            <CaptionInput
-              id="capture-voice-caption"
-              value={caption}
+            {mode === 'voice' && (
+              <div className="space-y-3">
+                <div className="rounded-2xl border border-[#232832] bg-[#0D0F12] p-4 text-center">
+                  <span className={cn('mx-auto flex h-12 w-12 items-center justify-center rounded-2xl', recording ? 'bg-[#F87171]/15 text-[#F87171]' : 'bg-[#34D399]/12 text-[#34D399]')}>
+                    <Mic className={cn('h-5 w-5', recording && 'animate-pulse')} />
+                  </span>
+                  <p className="mt-3 text-sm font-semibold text-[#F3F4F6]">
+                    {recording ? 'Идёт запись…' : audio ? 'Голос готов к отправке' : 'Запишите голос'}
+                  </p>
+                  <p className="num mt-1 text-xs text-[#9CA3AF]">
+                    {recording || audio ? formatRecordingTime(recordSeconds) : 'Микрофон используется только после вашего нажатия'}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => {
+                      if (recording) stopRecording()
+                      else if (audio) cancelRecording()
+                      else void startRecording()
+                    }}
+                    className={cn(
+                      'mt-4 inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-50',
+                      recording
+                        ? 'bg-[#F87171]/15 text-[#F87171]'
+                        : 'bg-[#34D399]/15 text-[#34D399] hover:bg-[#34D399]/25',
+                    )}
+                  >
+                    {recording ? <Square className="h-3.5 w-3.5" /> : audio ? <Upload className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                    {recording ? 'Остановить' : audio ? 'Перезаписать' : 'Начать запись'}
+                  </button>
+                </div>
+                <CaptionInput
+                  id="capture-voice-caption"
+                  value={caption}
+                  disabled={submitting}
+                  onChange={setCaption}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex shrink-0 flex-col gap-2">
+            <MediaButton
+              label="Фото"
+              icon={FileImage}
+              active={mode === 'photo'}
               disabled={submitting}
-              onChange={setCaption}
+              onClick={() => toggleMediaMode('photo')}
+            />
+            <MediaButton
+              label="Голос"
+              icon={Mic}
+              active={mode === 'voice'}
+              disabled={submitting}
+              onClick={() => toggleMediaMode('voice')}
             />
           </div>
-        )}
+        </div>
 
         {formError && (
           <p role="alert" className="rounded-xl border border-[#F87171]/25 bg-[#F87171]/8 px-3 py-2.5 text-xs leading-relaxed text-[#F87171]">
@@ -475,37 +372,41 @@ export function CaptureSheet({ open, onClose }: CaptureSheetProps) {
           className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#34D399] px-4 py-3.5 text-sm font-bold text-[#0D0F12] transition-transform hover:bg-[#4ADE80] active:scale-[0.99] disabled:opacity-50"
         >
           {submitting ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-          {submitting ? 'Сохраняем…' : mode === 'text' && textKind === 'task' ? 'Добавить задачу' : 'Сохранить'}
+          {submitting ? 'Сохраняем…' : 'Сохранить'}
         </button>
       </form>
     </BottomSheet>
   )
 }
 
-function ChoiceButton({
-  active,
+function MediaButton({
   label,
   icon: Icon,
+  active,
+  disabled,
   onClick,
 }: {
-  active: boolean
   label: string
-  icon: typeof Type
+  icon: typeof FileImage
+  active: boolean
+  disabled: boolean
   onClick: () => void
 }) {
   return (
     <button
       type="button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
       onClick={onClick}
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-colors',
+        'inline-flex h-10 w-10 items-center justify-center rounded-xl border transition-colors disabled:opacity-50',
         active
           ? 'border-[#34D399]/55 bg-[#34D399]/12 text-[#34D399]'
           : 'border-[#232832] bg-[#0D0F12] text-[#9CA3AF] hover:text-[#F3F4F6]',
       )}
     >
-      <Icon className="h-3.5 w-3.5" />
-      {label}
+      <Icon className="h-4 w-4" />
     </button>
   )
 }

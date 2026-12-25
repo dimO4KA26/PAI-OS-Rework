@@ -166,7 +166,7 @@ export function useTaskActions() {
       await invalidateTaskQueries()
       triggerHaptic('success')
       showToast({
-        message: 'Задача добавлена',
+        message: created.due_at ? 'Задача добавлена со сроком' : 'Задача добавлена',
         variant: 'success',
       })
       return created

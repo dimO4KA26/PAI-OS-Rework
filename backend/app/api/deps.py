@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.router import AIRouter
 from app.core.config import Settings, get_settings
 from app.core.security import TelegramAuthError, verify_telegram_init_data
 from app.core.time import utc_now
@@ -31,6 +32,19 @@ class Principal:
 
 def get_app_settings(request: Request) -> Settings:
     return getattr(request.app.state, "settings", None) or get_settings()
+
+
+async def get_ai_router(request: Request, settings: Settings = Depends(get_app_settings)):
+    """Return the app AI router; build (and close) a temporary one in tests."""
+    router_obj = getattr(request.app.state, "ai_router", None)
+    if router_obj is not None:
+        yield router_obj
+        return
+    temporary = AIRouter(settings)
+    try:
+        yield temporary
+    finally:
+        await temporary.aclose()
 
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
