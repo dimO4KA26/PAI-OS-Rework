@@ -1,0 +1,6 @@
+# Shell-скрипты должны запускаться на Linux/VM всегда с LF.
+*.sh text eol=lf
+infra/Caddyfile text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+*.nft text eol=lf
