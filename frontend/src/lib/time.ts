@@ -84,6 +84,12 @@ export function addCalendarDaysIso(dateIso: string, days: number): string {
   return `${String(utc.getUTCFullYear()).padStart(4, '0')}-${String(utc.getUTCMonth() + 1).padStart(2, '0')}-${String(utc.getUTCDate()).padStart(2, '0')}`
 }
 
+/** Returns the previous calendar month as YYYY-MM for a date or month input. */
+export function previousMonthIso(dateOrMonth: string): string {
+  const currentMonth = dateOrMonth.slice(0, 7)
+  return addCalendarDaysIso(`${currentMonth}-01`, -1).slice(0, 7)
+}
+
 export function localDayStartUtcMs(
   dateIso: string,
   timeZone: string = APP_TIMEZONE,

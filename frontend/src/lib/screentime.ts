@@ -1,4 +1,9 @@
-import type { ScreenTimeAppItem, ScreenTimeDeviceBreakdown } from '../api/types'
+import type {
+  ScreenTimeAppItem,
+  ScreenTimeDailyDay,
+  ScreenTimeDeviceBreakdown,
+} from '../api/types'
+import { addCalendarDaysIso } from './time'
 
 export interface CategoryStyle {
   key: string
@@ -273,4 +278,126 @@ export function extractDeviceSplit(
   }
 
   return { pcSeconds, iphoneSeconds, otherSeconds, hasPc, hasIphone }
+}
+
+export interface ScreenTimeWeekPoint {
+  date: string
+  totalSeconds: number | null
+  devices: ScreenTimeDeviceBreakdown[]
+  hasData: boolean
+}
+
+/** Builds a complete week without turning missing API days into fake zeroes. */
+export function buildWeeklyScreenTimePoints(
+  days: ReadonlyArray<ScreenTimeDailyDay>,
+  startDate: string,
+  count = 7,
+): ScreenTimeWeekPoint[] {
+  const byDate = new Map(days.map((day) => [day.date, day]))
+  return Array.from({ length: Math.max(0, count) }, (_, index) => {
+    const date = addCalendarDaysIso(startDate, index)
+    const day = byDate.get(date)
+    return {
+      date,
+      totalSeconds: day ? Math.max(0, Math.floor(day.total_seconds)) : null,
+      devices: day?.devices ?? [],
+      hasData: Boolean(day),
+    }
+  })
+}
+
+export interface ScrubChartPoint {
+  date: string
+  x: number
+  y: number | null
+  totalSeconds: number | null
+}
+
+export interface ScrubChartPadding {
+  top: number
+  right: number
+  bottom: number
+  left: number
+}
+
+/** Calculates SVG coordinates and preserves nulls for days without a report. */
+export function calculateScrubPoints(
+  points: ReadonlyArray<ScreenTimeWeekPoint>,
+  width: number,
+  height: number,
+  padding: ScrubChartPadding = { top: 16, right: 16, bottom: 24, left: 16 },
+): ScrubChartPoint[] {
+  const safeWidth = Math.max(0, width)
+  const safeHeight = Math.max(0, height)
+  const left = Math.min(Math.max(0, padding.left), safeWidth)
+  const right = Math.min(Math.max(0, padding.right), safeWidth - left)
+  const top = Math.min(Math.max(0, padding.top), safeHeight)
+  const bottom = Math.min(Math.max(0, padding.bottom), safeHeight - top)
+  const usableWidth = Math.max(0, safeWidth - left - right)
+  const usableHeight = Math.max(0, safeHeight - top - bottom)
+  const values = points
+    .map((point) => point.totalSeconds)
+    .filter((value): value is number => value !== null && Number.isFinite(value))
+  const maxValue = Math.max(1, ...values)
+
+  return points.map((point, index) => {
+    const ratio = points.length <= 1 ? 0.5 : index / (points.length - 1)
+    const x = left + ratio * usableWidth
+    const totalSeconds = point.totalSeconds
+    const y =
+      totalSeconds === null || !Number.isFinite(totalSeconds)
+        ? null
+        : top + (1 - Math.max(0, totalSeconds) / maxValue) * usableHeight
+    return { date: point.date, x, y, totalSeconds }
+  })
+}
+
+/** Converts a pointer position inside the chart to the closest of the 7 dates. */
+export function nearestPointIndex(
+  points: ReadonlyArray<unknown>,
+  x: number,
+  width: number,
+): number {
+  if (points.length === 0 || width <= 0 || !Number.isFinite(x)) return -1
+  const ratio = Math.min(1, Math.max(0, x / width))
+  return Math.round(ratio * (points.length - 1))
+}
+
+/** Smooth SVG path through real points, breaking the line at missing days. */
+export function buildSmoothLinePath(points: ReadonlyArray<ScrubChartPoint>): string {
+  const runs: ScrubChartPoint[][] = []
+  let current: ScrubChartPoint[] = []
+  for (const point of points) {
+    if (point.y === null) {
+      if (current.length > 0) runs.push(current)
+      current = []
+    } else {
+      current.push(point)
+    }
+  }
+  if (current.length > 0) runs.push(current)
+
+  return runs
+    .map((run) => {
+      const first = run[0]
+      if (!first || first.y === null) return ''
+      let path = `M ${first.x.toFixed(2)} ${first.y.toFixed(2)}`
+      for (let index = 0; index < run.length - 1; index += 1) {
+        const p0 = run[index - 1] ?? run[index]
+        const p1 = run[index]
+        const p2 = run[index + 1]
+        const p3 = run[index + 2] ?? p2
+        if (!p0 || !p1 || !p2 || p1.y === null || p2.y === null) continue
+        const p0y = p0.y ?? p1.y
+        const p3y = p3.y ?? p2.y
+        const control1X = p1.x + (p2.x - p0.x) / 6
+        const control1Y = p1.y + (p2.y - p0y) / 6
+        const control2X = p2.x - (p3.x - p1.x) / 6
+        const control2Y = p2.y - (p3y - p1.y) / 6
+        path += ` C ${control1X.toFixed(2)} ${control1Y.toFixed(2)}, ${control2X.toFixed(2)} ${control2Y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`
+      }
+      return path
+    })
+    .filter(Boolean)
+    .join(' ')
 }

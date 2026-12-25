@@ -132,10 +132,16 @@ export async function apiRequest<T>(
     headers[TELEGRAM_INIT_DATA_HEADER] = initData
   }
 
-  let serializedBody: string | undefined
+  let serializedBody: BodyInit | undefined
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
   if (body !== undefined) {
-    headers['Content-Type'] = 'application/json'
-    serializedBody = JSON.stringify(body)
+    if (isFormData) {
+      // The browser must set the multipart boundary itself.
+      serializedBody = body as FormData
+    } else {
+      headers['Content-Type'] = 'application/json'
+      serializedBody = JSON.stringify(body)
+    }
   }
 
   let response: Response

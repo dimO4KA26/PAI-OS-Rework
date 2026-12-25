@@ -113,3 +113,175 @@ export interface ScreenTimeCombinedOut {
   devices: ScreenTimeDeviceBreakdown[]
   top_apps: ScreenTimeAppItem[]
 }
+
+export interface ScreenTimeDailyDay {
+  date: string
+  total_seconds: number
+  reports_count: number
+  devices: ScreenTimeDeviceBreakdown[]
+}
+
+export interface ScreenTimeDailyOut {
+  timezone: string
+  start_date: string | null
+  end_date: string | null
+  days: ScreenTimeDailyDay[]
+}
+
+export type BaseCategory = 'recent' | 'video' | 'movie' | 'product'
+
+export interface EntryOut {
+  id: number
+  kind: 'note' | 'entry' | 'video' | 'movie' | 'product' | string | null
+  source: string | null
+  title: string
+  content: string
+  summary: string
+  url: string | null
+  status: string | null
+  rating: number | null
+  note: string | null
+  poster_url: string | null
+  year: number | null
+  genres: string[]
+  overview: string | null
+  vote_average: number | null
+  price: number | null
+  currency: string | null
+  image_url: string | null
+  description: string | null
+  tags: string[]
+  tmdb_status: string | null
+  offers_checked_at: string | null
+  metadata: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface CaptureOut {
+  id: number
+  source: 'text' | 'link' | 'video' | 'photo' | 'voice' | string
+  status: string
+  error: string | null
+  result: Record<string, unknown> | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CaptureCreateInput {
+  source: 'text' | 'link' | 'video'
+  text?: string | null
+  url?: string | null
+  title?: string | null
+}
+
+export interface WorkoutSetOut {
+  exercise_id: number
+  reps: number
+  added_weight_kg: number
+  rir: number | null
+}
+
+export interface WorkoutSetSummaryOut extends WorkoutSetOut {
+  effective_weight_kg: number | null
+}
+
+export interface WorkoutExerciseSummaryOut {
+  exercise_id: number
+  name: string
+  weight_mode: string | null
+  muscle_group: string | null
+  movement_pattern: string | null
+  sets_count: number
+  total_reps: number
+  best_reps: number
+  tonnage_kg: number | null
+  max_effective_weight_kg: number | null
+  max_added_weight_kg: number
+  added_tonnage_kg: number
+  avg_rir: number | null
+  sets: WorkoutSetSummaryOut[]
+}
+
+export interface WorkoutSessionSummaryOut {
+  session_id: number | null
+  date: string | null
+  total_sets: number
+  total_reps: number
+  tonnage_kg: number | null
+  tonnage_complete: boolean
+  sets_by_muscle_group: Record<string, number>
+  sets_by_movement_pattern: Record<string, number>
+  pull_push: {
+    push_sets: number
+    pull_sets: number
+    legs_sets: number
+    core_sets: number
+    ratio: number | null
+    imbalance: boolean
+    imbalance_reason: string | null
+  }
+  avg_rir: number | null
+  rir_sets_count: number
+  recovery: {
+    sleep_hours: number | null
+    sleep_quality: number | null
+    notes: string | null
+    body_weight_kg: number | null
+    duration_seconds: number | null
+  }
+  exercises: WorkoutExerciseSummaryOut[]
+}
+
+export interface WorkoutSessionOut {
+  id: number
+  date: string
+  started_at: string | null
+  ended_at: string | null
+  duration_seconds: number | null
+  body_weight_kg: number | null
+  sleep_hours: number | null
+  sleep_quality: number | null
+  notes: string | null
+  sets: WorkoutSetOut[]
+  summary: WorkoutSessionSummaryOut
+  comparison: unknown | null
+  ai_review: string | null
+  ai_model: string | null
+  ai_reviewed_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface HabitOut {
+  id: number
+  name: string
+  description: string | null
+  is_active: boolean
+  schedule_json: Record<string, unknown>
+  done_today: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface HabitNoteOut {
+  id: number
+  habit_id: number
+  date: string | null
+  note: string
+  created_at: string
+  updated_at: string
+}
+
+export interface HabitCalendarDay {
+  date: string
+  completed: number
+  total: number
+  percent: number
+}
+
+export interface HabitCalendarOut {
+  month: string
+  total_active: number
+  days: HabitCalendarDay[]
+}
