@@ -124,6 +124,53 @@ sudo bash /opt/pai-os/infra/restore.sh --restart /opt/pai-os/backups/pai-os-....
 
 Оба агента отправляют чистый JSON в `POST /api/v1/screen-time/reports`.
 
+## iPhone Shortcut: заметки, голос и фото
+
+Тот же Bearer-токен устройства работает и для «быстрых заметок»: текст и ссылки
+уходят в очередь как обычный capture, голосовые и фото — через multipart-загрузку.
+Их разбирает воркер: голос — Whisper (Groq), фото — ИИ-зрение, дальше обычная
+ИИ-классификация в задачи/привычки/базу.
+
+Действия в Shortcuts: **Get Contents of URL** (Method `POST`), заголовок
+`Authorization: Bearer <DEVICE_TOKEN>`.
+
+- **Текст или ссылка** — `POST /api/v1/captures`, body **JSON**:
+
+  ```json
+  {"source": "auto", "text": "купить хлеб завтра https://example.com/article"}
+  ```
+
+  `source: "auto"` сам определяет, что это: текст, ссылка или видео
+  (TikTok / Instagram / YouTube). Ответ — `201` с `status: "pending"`.
+
+- **Голос** — `POST /api/v1/captures/upload`, body **Form** (multipart):
+
+  ```
+  kind   = voice
+  file   = <запись>          (например Запись.m4a; принимаются audio/mp4,
+                              audio/x-m4a, audio/m4a, audio/aac и .m4a без
+                              Content-Type; лимит 15 МБ)
+  caption= необязательная подпись
+  ```
+
+- **Фото** — тот же эндпоинт: `kind=photo`, `file=<фото>` (`image/jpeg`,
+  `image/png`, `image/webp`, `image/gif`, `image/heic`, `image/heif`;
+  лимит 8 МБ), `caption` по желанию.
+
+Проверка из терминала:
+
+```bash
+curl -fsS -X POST https://pai.example.com/api/v1/captures \
+  -H "Authorization: Bearer $DEVICE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"source":"auto","text":"купить хлеб"}'
+
+curl -fsS -X POST https://pai.example.com/api/v1/captures/upload \
+  -H "Authorization: Bearer $DEVICE_TOKEN" \
+  -F kind=voice -F "file=@Запись.m4a" -F "caption=позвонить в сервис"
+```
+
+Отозванный токен (`/device_revoke <id>`) и запрос без авторизации получают `401`.
+
 ## Безопасность
 
 - Fail-closed авторизация, HMAC-проверка `initData`, секрет вебхука,
