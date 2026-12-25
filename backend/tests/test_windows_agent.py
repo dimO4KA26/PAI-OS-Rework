@@ -1,5 +1,7 @@
 """Windows agent: idle-aware aggregation, offline queue and payload format."""
 
+import urllib.error
+import urllib.request
 from datetime import UTC, date, datetime, timedelta, timezone
 
 import httpx
@@ -138,7 +140,7 @@ def test_flush_queue_stops_on_first_failure(tmp_path, monkeypatch):
         queue.append({"n": index})
     sent: list[int] = []
 
-    def fake_send(api_base, token, payload, *, timeout=20):
+    def fake_send(api_base, token, payload, *, timeout=20, allow_insecure_http=False):
         sent.append(payload["n"])
         return payload["n"] == 1  # first upload works, second fails
 
@@ -161,7 +163,7 @@ def test_sync_report_queues_offline_then_replays(tmp_path, monkeypatch):
 
     order: list[int] = []
 
-    def back_online(api_base, token, payload, *, timeout=20):
+    def back_online(api_base, token, payload, *, timeout=20, allow_insecure_http=False):
         order.append(payload["n"])
         return True
 
@@ -267,3 +269,154 @@ def test_sample_tick_clamps_sleep_gap(tmp_path, monkeypatch):
     second_payload = agent.sample_tick(config, now=second)
     assert second_payload["total_screen_time_seconds"] == (30 - 5) + (60 - 5)
     assert second_payload["apps"] == [{"name": "TestApp", "duration_seconds": 80}]
+
+
+# ---------------------------------------------------------------------------
+# API base URL policy and redirect handling (token must never leak).
+# ---------------------------------------------------------------------------
+def test_validate_api_base_url_accepts_https_only_by_default():
+    validate = agent.validate_api_base_url
+    assert validate("https://api.example.com") == "https://api.example.com"
+    assert validate("https://api.example.com/") == "https://api.example.com"
+    assert validate("https://api.example.com:8443/v1") == "https://api.example.com:8443/v1"
+    assert validate("  https://api.example.com  ") == "https://api.example.com"
+    for bad in (
+        "",
+        "   ",
+        "api.example.com",
+        "ftp://api.example.com",
+        "http://api.example.com",
+        "http://localhost:8000",  # loopback HTTP still needs the explicit flag
+        "http://127.0.0.1:8000",
+        "https://user:pass@api.example.com",
+        "https://user@api.example.com",
+        "https://api.example.com:99999",
+        "https://exa mple.com",
+        "https://",
+    ):
+        with pytest.raises(ValueError):
+            validate(bad)
+
+
+def test_validate_api_base_url_loopback_http_requires_explicit_flag():
+    validate = agent.validate_api_base_url
+    assert validate("http://localhost:8000", allow_insecure_http=True) == "http://localhost:8000"
+    assert validate("http://127.0.0.1:8000/", allow_insecure_http=True) == "http://127.0.0.1:8000"
+    assert validate("http://[::1]:8000", allow_insecure_http=True) == "http://[::1]:8000"
+    # The flag never legitimises plain HTTP to a real host.
+    with pytest.raises(ValueError):
+        validate("http://api.example.com", allow_insecure_http=True)
+    with pytest.raises(ValueError):
+        validate("http://localhost:8000.evil.example.com", allow_insecure_http=True)
+
+
+def test_env_allows_insecure_http_only_for_explicit_truthy_values():
+    flag = agent.env_allows_insecure_http
+    assert flag({"ALLOW_INSECURE_HTTP": "1"}) is True
+    assert flag({"ALLOW_INSECURE_HTTP": "true"}) is True
+    assert flag({"ALLOW_INSECURE_HTTP": " TRUE "}) is True
+    assert flag({"ALLOW_INSECURE_HTTP": "yes"}) is True
+    assert flag({"ALLOW_INSECURE_HTTP": "on"}) is True
+    assert flag({"ALLOW_INSECURE_HTTP": "0"}) is False
+    assert flag({"ALLOW_INSECURE_HTTP": ""}) is False
+    assert flag({"ALLOW_INSECURE_HTTP": "2"}) is False
+    assert flag({}) is False
+
+
+def test_redirect_handler_blocks_token_leak_to_other_origin_and_downgrade():
+    handler = agent._NoCrossOriginRedirectHandler()
+    request = urllib.request.Request(
+        "https://api.example.com/api/v1/screen-time/reports",
+        data=b"{}",
+        method="POST",
+        headers={"Authorization": "Bearer secret-token"},
+    )
+    # Cross-origin redirect: never followed (urllib would forward the token).
+    assert (
+        handler.redirect_request(
+            request, None, 302, "Found", {}, "https://evil.example.com/steal"
+        )
+        is None
+    )
+    # Same host but HTTPS -> HTTP downgrade: never followed either.
+    assert (
+        handler.redirect_request(
+            request, None, 302, "Found", {}, "http://api.example.com/steal"
+        )
+        is None
+    )
+    # Different port is a different origin too.
+    assert (
+        handler.redirect_request(
+            request, None, 302, "Found", {}, "https://api.example.com:9999/x"
+        )
+        is None
+    )
+    # Same-origin redirect is followed and keeps the Authorization header.
+    followed = handler.redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        {},
+        "https://api.example.com/api/v1/screen-time/reports/",
+    )
+    assert followed is not None
+    assert followed.get_header("Authorization") == "Bearer secret-token"
+
+
+def test_send_report_refuses_insecure_base_without_touching_network(monkeypatch):
+    def boom_opener():
+        raise AssertionError("network must not be touched for a rejected base URL")
+
+    monkeypatch.setattr(agent, "_build_opener", boom_opener)
+    assert agent.send_report("http://api.example.com", "token", {}) is False
+    assert agent.send_report("http://127.0.0.1:8000", "token", {}) is False
+    assert agent.send_report("https://user:pass@api.example.com", "token", {}) is False
+
+
+def test_send_report_fails_closed_when_redirect_is_refused(monkeypatch):
+    class RefusingOpener:
+        def open(self, request, timeout=None):
+            raise urllib.error.HTTPError(
+                request.full_url, 302, "Found", hdrs=None, fp=None
+            )
+
+    monkeypatch.setattr(agent, "_build_opener", lambda: RefusingOpener())
+    assert agent.send_report("https://api.example.com", "token", {}) is False
+
+
+def test_sync_tick_rejects_http_base_and_never_queues(tmp_path, monkeypatch):
+    def boom_send(*args, **kwargs):
+        raise AssertionError("send_report must not run for a rejected base URL")
+
+    monkeypatch.setattr(agent, "send_report", boom_send)
+    queue_path = tmp_path / "queue.json"
+    config = {
+        "API_BASE_URL": "http://api.example.com",
+        "DEVICE_TOKEN": "token",
+        "QUEUE_FILE": str(queue_path),
+    }
+    assert agent.sync_tick(config, {"total_screen_time_seconds": 1}) is False
+    assert OfflineQueue(queue_path).load() == []
+
+
+def test_sync_tick_allows_loopback_http_only_with_explicit_flag(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_send(api_base, token, payload, *, timeout=20, allow_insecure_http=False):
+        seen["base"] = api_base
+        seen["allow_http"] = allow_insecure_http
+        return True
+
+    monkeypatch.setattr(agent, "send_report", fake_send)
+    queue_path = tmp_path / "queue.json"
+    config = {
+        "API_BASE_URL": "http://127.0.0.1:8000/",
+        "DEVICE_TOKEN": "token",
+        "QUEUE_FILE": str(queue_path),
+        "ALLOW_INSECURE_HTTP": "1",
+    }
+    assert agent.sync_tick(config, {"total_screen_time_seconds": 1}) is True
+    assert seen == {"base": "http://127.0.0.1:8000", "allow_http": True}
+    assert OfflineQueue(queue_path).load() == []
