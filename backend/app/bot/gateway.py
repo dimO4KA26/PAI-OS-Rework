@@ -61,9 +61,11 @@ class AiogramGateway:
         return data, info.file_path
 
     async def set_webhook(self, url: str, secret_token: str) -> bool:
+        # drop_pending_updates=False: a restart must never discard
+        # undelivered Telegram updates that arrived while we were down.
         return bool(
             await self.bot.set_webhook(
-                url=url, secret_token=secret_token, drop_pending_updates=True
+                url=url, secret_token=secret_token, drop_pending_updates=False
             )
         )
 

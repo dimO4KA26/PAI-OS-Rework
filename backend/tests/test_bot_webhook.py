@@ -543,3 +543,21 @@ async def test_album_transfer_to_capture_queue_is_atomic(database, monkeypatch):
     # A second transfer queues nothing again (no duplicate capture).
     assert await store.transfer_due_albums(owner_telegram_id=OWNER_ID, now=later) == []
     assert len(await get_captures(database)) == 1
+
+
+@pytest.mark.asyncio
+async def test_aiogram_gateway_does_not_drop_pending_updates_on_webhook_setup():
+    from app.bot.gateway import AiogramGateway
+
+    gateway = AiogramGateway("123456:TESTTOKEN")
+    captured: dict = {}
+
+    class StubBot:
+        async def set_webhook(self, **kwargs):
+            captured.update(kwargs)
+            return True
+
+    gateway.bot = StubBot()
+    assert await gateway.set_webhook("https://example.org/webhook", "secret") is True
+    assert captured["url"] == "https://example.org/webhook"
+    assert captured["drop_pending_updates"] is False
