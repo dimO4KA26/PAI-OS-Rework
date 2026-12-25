@@ -301,3 +301,98 @@ async def test_video_worker_reenrich_updates_existing_entry(database, capture_pa
 
         entries = list((await session.scalars(select(Entry))).all())
         assert len(entries) == 1
+
+
+# ---------------------------------------------------------------------------
+# Shared video platform whitelist + download size hard limits.
+# ---------------------------------------------------------------------------
+def test_video_platform_whitelist_is_shared_and_strict():
+    from app.bot.handlers import is_video_url
+    from app.core.net import SSRFError
+    from app.services.video import YtDlpDownloader, platform_for
+    from app.services.video_platforms import is_supported_video_url, video_platform_for_url
+
+    cases = {
+        "https://www.youtube.com/watch?v=x": "youtube",
+        "https://youtu.be/x": "youtube",
+        "https://music.youtube.com/watch?v=x": "youtube",
+        "https://www.youtube-nocookie.com/embed/x": "youtube",
+        "https://vt.tiktok.com/ZS123/": "tiktok",
+        "https://vm.tiktok.com/ZS123/": "tiktok",
+        "https://www.instagram.com/reel/x/": "instagram",
+        "https://vimeo.com/123": None,
+        "https://93.184.216.34/video.mp4": None,
+        "https://nottiktok.com/x": None,
+        "https://youtube.com.evil.example/x": None,
+        "https://notyoutu.be/x": None,
+        "not-a-url": None,
+    }
+    for url, platform in cases.items():
+        assert video_platform_for_url(url) == platform, url
+        assert platform_for(url) == platform, url
+        assert is_supported_video_url(url) == (platform is not None), url
+        assert is_video_url(url) == (platform is not None), url
+
+    # yt-dlp options: one video only, even for metadata extraction.
+    options = YtDlpDownloader()._opts(skip_download=True)
+    assert options["noplaylist"] is True
+
+    # Private/loopback targets are rejected before yt-dlp is even loaded.
+    downloader = YtDlpDownloader()
+    for method in (downloader.metadata, downloader.comments):
+        with pytest.raises(SSRFError):
+            method("http://127.0.0.1:8000/video")
+    with pytest.raises(SSRFError):
+        downloader.download_audio("http://169.254.169.254/video", Path("."))
+
+
+def test_size_limit_hook_aborts_oversized_downloads():
+    from app.services.video import MAX_AUDIO_BYTES, VideoEnrichmentError, _size_limit_hook
+
+    hook = _size_limit_hook(1000)
+    hook({"status": "downloading", "downloaded_bytes": 999, "total_bytes": 1000})
+    hook({"status": "downloading", "downloaded_bytes": 10, "total_bytes_estimate": 1000})
+    hook({"status": "finished", "downloaded_bytes": 5000})  # not downloading: ignored
+    hook({"status": "downloading"})  # unknown sizes: nothing to enforce yet
+    with pytest.raises(VideoEnrichmentError):
+        hook({"status": "downloading", "downloaded_bytes": 1001})
+    with pytest.raises(VideoEnrichmentError):
+        hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 1001})
+    with pytest.raises(VideoEnrichmentError):
+        hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes_estimate": 1001})
+    assert MAX_AUDIO_BYTES == 25 * 1024 * 1024
+
+
+def test_download_options_carry_size_caps(tmp_path, monkeypatch):
+    """_download passes max_filesize + progress hook sized per target kind."""
+    from app.services.video import MAX_AUDIO_BYTES, MAX_VIDEO_BYTES, YtDlpDownloader
+
+    captured: dict = {}
+
+    class FakeYDL:
+        def __init__(self, options):
+            captured.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            return {}
+
+    class FakeModule:
+        YoutubeDL = FakeYDL
+
+    downloader = YtDlpDownloader()
+    monkeypatch.setattr(downloader, "_load", lambda: FakeModule)
+    # Public IP literal: sync SSRF validation passes without DNS/network.
+    assert downloader.download_audio("https://93.184.216.34/video", tmp_path) is None
+    assert captured["max_filesize"] == MAX_AUDIO_BYTES
+    assert captured["noplaylist"] is True
+    assert captured["progress_hooks"]
+    captured.clear()
+    assert downloader.download_video("https://93.184.216.34/video", tmp_path) is None
+    assert captured["max_filesize"] == MAX_VIDEO_BYTES
+    assert captured["progress_hooks"]

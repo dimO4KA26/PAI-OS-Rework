@@ -19,13 +19,14 @@ import httpx
 
 from app.ai import AIConfigurationError, AIProviderError, AIRouter, ImageInput
 from app.core.logging import mask_secrets
-from app.core.net import SSRFError, async_validate_external_url
+from app.core.net import SSRFError, async_validate_external_url, validate_external_url
 from app.core.paths import (
     CapturePathError,
     async_ensure_capture_root,
     validate_capture_path,
     video_temp_root,
 )
+from app.services.video_platforms import video_platform_for_url
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ MAX_SLIDE_BYTES = 8 * 1024 * 1024
 MAX_SLIDES = 10
 MAX_COMMENTS = 20
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
+# Hard cap enforced while yt-dlp downloads (max_filesize + progress hook),
+# not merely after the file lands on disk; only the worst-quality stream
+# variant is ever requested for the frame scan.
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
 MAX_REDIRECTS = 5
 IMAGE_EXTENSIONS = frozenset({"jpg", "jpeg", "png", "webp", "heic", "gif"})
 IMAGE_MIME = {
@@ -82,17 +87,8 @@ def _plain(value: object) -> object:
 
 
 def platform_for(url: str) -> str | None:
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-    except ValueError:
-        return None
-    if "tiktok" in host:
-        return "tiktok"
-    if "instagram" in host:
-        return "instagram"
-    if "youtube" in host or host.endswith("youtu.be"):
-        return "youtube"
-    return None
+    """Supported-platform label for a URL (shared whitelist; see video_platforms)."""
+    return video_platform_for_url(url)
 
 
 def _image_urls(info: dict) -> list[str]:
@@ -123,6 +119,27 @@ def _error(errors: dict, step: str, exc: BaseException) -> None:
     logger.warning("Video enrichment step failed: %s (%s)", step, type(exc).__name__)
 
 
+def _size_limit_hook(limit_bytes: int):
+    """yt-dlp progress hook that aborts the download once a cap is exceeded.
+
+    ``max_filesize`` alone is bypassable when a site does not report the
+    final size up front (unknown / estimated totals, chunked transfers),
+    so the downloaded byte counter is checked on every progress event.
+    Raising inside the hook aborts the download; the partial file stays in
+    the pipeline temp dir and is removed by the pipeline cleanup.
+    """
+
+    def hook(status: dict) -> None:
+        if status.get("status") != "downloading":
+            return
+        downloaded = status.get("downloaded_bytes") or 0
+        total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
+        if downloaded > limit_bytes or total > limit_bytes:
+            raise VideoEnrichmentError("Downloaded file is too large")
+
+    return hook
+
+
 class YtDlpDownloader:
     """Blocking yt-dlp adapter. Only call it through ``asyncio.to_thread``."""
 
@@ -136,7 +153,9 @@ class YtDlpDownloader:
             "noprogress": True,
             "socket_timeout": 20,
             "retries": 1,
-            "noplaylist": False,
+            # Metadata/comments describe one video only: never expand a
+            # playlist URL into its whole list.
+            "noplaylist": True,
         }
         if self.ffmpeg_location:
             options["ffmpeg_location"] = self.ffmpeg_location
@@ -151,12 +170,19 @@ class YtDlpDownloader:
         return yt_dlp
 
     def metadata(self, url: str) -> dict:
+        # Re-validate here (not only in the pipeline) so the downloader is
+        # safe when used standalone. This blocks direct private-IP URLs;
+        # redirects *inside* yt-dlp to private addresses cannot be
+        # re-validated per hop in-process and need an egress firewall
+        # (Stage 9 infra) — see the security report.
+        validate_external_url(url)
         yt_dlp = self._load()
         with yt_dlp.YoutubeDL(self._opts(skip_download=True)) as ydl:
             info = ydl.extract_info(url, download=False)
         return _plain(info) if isinstance(info, dict) else {}
 
     def comments(self, url: str, limit: int = MAX_COMMENTS) -> list[dict]:
+        validate_external_url(url)
         yt_dlp = self._load()
         with yt_dlp.YoutubeDL(self._opts(skip_download=True, getcomments=True)) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -182,9 +208,16 @@ class YtDlpDownloader:
         return result
 
     def _download(self, url: str, workdir: Path, *, kind: str) -> Path | None:
+        validate_external_url(url)
         yt_dlp = self._load()
         template = str(Path(workdir) / f"{kind}.%(ext)s")
-        options = self._opts(outtmpl=template, noplaylist=True)
+        limit = MAX_AUDIO_BYTES if kind == "audio" else MAX_VIDEO_BYTES
+        options = self._opts(
+            outtmpl=template,
+            noplaylist=True,
+            max_filesize=limit,
+            progress_hooks=[_size_limit_hook(limit)],
+        )
         if kind == "audio":
             options["format"] = "bestaudio/best"
             options["postprocessors"] = [

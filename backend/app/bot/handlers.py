@@ -26,6 +26,7 @@ from app.services.uploads import (
     normalize_mime,
     save_upload,
 )
+from app.services.video_platforms import is_supported_video_url
 from app.services.weekly_review import WeeklyReviewService
 
 from .formatting import bold, code, esc, format_duration
@@ -35,16 +36,8 @@ if TYPE_CHECKING:
 
 URL_RE = re.compile(r"https?://[^\s<>\"'\x00]+", re.IGNORECASE)
 TRAILING_PUNCTUATION = ".,!?;:)]}\"'»"
-VIDEO_HOSTS = frozenset(
-    {
-        "tiktok.com",
-        "instagram.com",
-        "youtube.com",
-        "youtu.be",
-        "youtube-nocookie.com",
-        "youtube.googleapis.com",
-    }
-)
+# The video platform whitelist lives in app.services.video_platforms and is
+# shared with the captures API; do not redefine hosts here.
 
 
 def extract_urls(text: str) -> list[str]:
@@ -57,11 +50,7 @@ def extract_urls(text: str) -> list[str]:
 
 
 def is_video_url(url: str) -> bool:
-    try:
-        host = (urlsplit(url).hostname or "").lower().removeprefix("www.")
-    except ValueError:
-        return False
-    return any(host == domain or host.endswith(f".{domain}") for domain in VIDEO_HOSTS)
+    return is_supported_video_url(url)
 
 
 async def _send(bot_app: "TelegramBotApp", chat_id: int, text: str, *, markup=None) -> None:
