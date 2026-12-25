@@ -27,11 +27,36 @@ SECRET = "test-secret-token"
 class FakeGateway:
     def __init__(self, files: dict[str, tuple[bytes, str | None]] | None = None) -> None:
         self.messages: list[dict] = []
+        self.edits: list[dict] = []
         self.files = files or {}
         self.webhooks: list[tuple[str, str]] = []
+        self._next_message_id = 1
 
-    async def send_message(self, chat_id: int, text: str, *, reply_markup=None) -> None:
-        self.messages.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+    async def send_message(self, chat_id: int, text: str, *, reply_markup=None) -> int:
+        message_id = self._next_message_id
+        self._next_message_id += 1
+        self.messages.append(
+            {
+                "message_id": message_id,
+                "chat_id": chat_id,
+                "text": text,
+                "reply_markup": reply_markup,
+            }
+        )
+        return message_id
+
+    async def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, *, reply_markup=None
+    ) -> bool:
+        self.edits.append(
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "reply_markup": reply_markup,
+            }
+        )
+        return True
 
     async def download_file(self, file_id: str, *, max_bytes: int) -> tuple[bytes, str | None]:
         data, filename = self.files[file_id]

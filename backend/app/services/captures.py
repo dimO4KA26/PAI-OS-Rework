@@ -18,6 +18,14 @@ from app.ai import (
     AIRouter,
     ImageInput,
 )
+from app.bot.status import (
+    STATUS_ANALYZING_PHOTO,
+    STATUS_CREATING_CARD,
+    STATUS_PROCESSING_LINK,
+    STATUS_PROCESSING_VIDEO,
+    STATUS_TRANSCRIBING,
+    CaptureStatusUpdater,
+)
 from app.core.logging import mask_secrets
 from app.core.net import async_validate_external_url
 from app.core.paths import async_validate_capture_path
@@ -281,19 +289,29 @@ class CaptureProcessor:
         self.router = router
         self.tmdb = tmdb
 
-    async def process(self, capture: Capture, session: AsyncSession) -> dict:
+    async def process(
+        self,
+        capture: Capture,
+        session: AsyncSession,
+        *,
+        status: CaptureStatusUpdater | None = None,
+    ) -> dict:
         if capture.source == "video":
             raise ValueError("Video captures must use the video worker")
         payload = capture.payload or {}
         text = _payload_text(payload)
         url = payload.get("url") if isinstance(payload.get("url"), str) else None
         if capture.source == "link" or url:
+            if status is not None and capture.source == "link":
+                await status.update(STATUS_PROCESSING_LINK)
             await async_validate_external_url(url)
         ai_steps: dict = {}
         ai_errors: dict = {}
         if capture.source == "voice":
             audio, filename, mime_type = await _audio_bytes(payload, read=self.router is not None)
             if self.router and audio:
+                if status is not None:
+                    await status.update(STATUS_TRANSCRIBING)
                 try:
                     response = await self.router.audio(
                         audio, audio_filename=filename, audio_mime_type=mime_type
@@ -305,6 +323,8 @@ class CaptureProcessor:
         if capture.source == "photo":
             images = await _images(payload, read=self.router is not None)
             if self.router and images:
+                if status is not None:
+                    await status.update(STATUS_ANALYZING_PHOTO)
                 try:
                     response = await self.router.vision(
                         "Опиши фото по фактам, без выдуманных деталей.", images
@@ -313,6 +333,8 @@ class CaptureProcessor:
                     text = _combine_text(text, response.text)
                 except AIConfigurationError as exc:
                     _record_ai_error(ai_steps, ai_errors, AIRole.vision, exc, self.router)
+        if status is not None and capture.source != "link":
+            await status.update(STATUS_CREATING_CARD)
         classification: dict = {}
         if self.router and text:
             try:
@@ -363,9 +385,13 @@ class CaptureProcessor:
                 due_at=due_at,
                 due_source=due_source,
             )
+            if status is not None:
+                status.set_result(kind="task", title=title, due_at=due_at)
             return {"kind": kind, "task_id": task.id, **metadata}
         if kind == "habit":
             habit = await HabitRepository(session).create(capture.user_id, title, summary or None)
+            if status is not None:
+                status.set_result(kind="habit", title=title)
             return {"kind": kind, "habit_id": habit.id, **metadata}
         entry = await EntryRepository(session).create(
             capture.user_id,
@@ -385,6 +411,8 @@ class CaptureProcessor:
                 logger.warning("Movie auto-enrichment skipped: %s", mask_secrets(str(exc)))
             else:
                 metadata["tmdb_status"] = tmdb_status
+        if status is not None:
+            status.set_result(kind=kind, title=title)
         return {"kind": kind, "entry_id": entry.id, **metadata}
 
 
@@ -432,7 +460,13 @@ class VideoCaptureProcessor:
                 return entry
         return await repository.create(capture.user_id, capture_id=capture.id, **values)
 
-    async def process(self, capture: Capture, session: AsyncSession) -> dict:
+    async def process(
+        self,
+        capture: Capture,
+        session: AsyncSession,
+        *,
+        status: CaptureStatusUpdater | None = None,
+    ) -> dict:
         if capture.source != "video":
             raise ValueError("Non-video capture passed to the video worker")
         payload = capture.payload or {}
@@ -453,6 +487,8 @@ class VideoCaptureProcessor:
                 raise ValueError("Video file is empty")
         else:
             await async_validate_external_url(None)
+        if status is not None:
+            await status.update(STATUS_PROCESSING_VIDEO)
         text = _payload_text(payload)
         title_hint = payload.get("title") if isinstance(payload.get("title"), str) else ""
         if url:
@@ -487,6 +523,8 @@ class VideoCaptureProcessor:
                 "metadata_json": metadata,
             },
         )
+        if status is not None:
+            status.set_result(kind="video", title=title)
         return {
             "kind": "video",
             "entry_id": entry.id,

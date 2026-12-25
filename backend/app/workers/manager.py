@@ -39,10 +39,13 @@ class WorkerManager:
         if not temp_dir.is_absolute():
             temp_dir = PROJECT_ROOT / temp_dir
         self.tmdb = TMDBClient(settings.tmdb_api_key) if settings.tmdb_api_key else None
+        gateway_provider = (lambda: bot_app.gateway) if bot_app is not None else None
         self.capture_worker = CaptureWorker(
             session_factory,
             CaptureProcessor(router, tmdb=self.tmdb),
             settings.worker_poll_interval_seconds,
+            gateway_provider=gateway_provider,
+            timezone=settings.timezone,
         )
         self.video_worker = VideoWorker(
             session_factory,
@@ -50,6 +53,8 @@ class WorkerManager:
             concurrency=settings.video_concurrency,
             poll_interval=settings.worker_poll_interval_seconds,
             temp_dir=temp_dir,
+            gateway_provider=gateway_provider,
+            timezone=settings.timezone,
         )
         self.scheduler = Scheduler(session_factory, tick_seconds=settings.scheduler_tick_seconds)
         self.scheduler.register("recover_stale_captures", self.recover_stale_captures)
