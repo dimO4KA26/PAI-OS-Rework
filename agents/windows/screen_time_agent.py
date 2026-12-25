@@ -390,7 +390,7 @@ def run_forever(config: dict[str, str], sample_interval: int, sync_interval: int
             if payload is not None and time.monotonic() >= next_sync_at:
                 sync_tick(config, payload)
                 next_sync_at = time.monotonic() + sync_interval
-        except Exception as exc:  # never die on a single bad cycle
+        except Exception as exc:  # noqa: BLE001 # watchdog: one bad cycle must never kill the agent
             print(f"[agent] cycle failed: {exc}", file=sys.stderr)
         time.sleep(max(1, sample_interval))
 
