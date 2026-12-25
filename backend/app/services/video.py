@@ -91,6 +91,20 @@ def platform_for(url: str) -> str | None:
     return video_platform_for_url(url)
 
 
+def ensure_supported_video_platform(url: str) -> str:
+    """Return the whitelisted platform name or raise ``VideoEnrichmentError``.
+
+    Fail-closed gate shared by the pipeline, the capture processor and
+    the yt-dlp downloader: a legacy or hand-crafted capture whose URL is
+    not on the platform whitelist (e.g. queued before intake validation
+    existed) must never reach yt-dlp or any other network download.
+    """
+    platform = video_platform_for_url(url)
+    if platform is None:
+        raise VideoEnrichmentError("Unsupported video platform")
+    return platform
+
+
 def _image_urls(info: dict) -> list[str]:
     entries = info.get("entries") or []
     urls: list[str] = []
@@ -171,11 +185,13 @@ class YtDlpDownloader:
 
     def metadata(self, url: str) -> dict:
         # Re-validate here (not only in the pipeline) so the downloader is
-        # safe when used standalone. This blocks direct private-IP URLs;
-        # redirects *inside* yt-dlp to private addresses cannot be
-        # re-validated per hop in-process and need an egress firewall
-        # (Stage 9 infra) — see the security report.
+        # safe when used standalone: SSRF check for direct private-IP
+        # URLs plus the platform whitelist gate. Redirects *inside*
+        # yt-dlp to private addresses still cannot be re-validated per
+        # hop in-process and need an egress firewall (Stage 9 infra —
+        # SSRF is therefore NOT fully solved by these checks alone).
         validate_external_url(url)
+        ensure_supported_video_platform(url)
         yt_dlp = self._load()
         with yt_dlp.YoutubeDL(self._opts(skip_download=True)) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -183,6 +199,7 @@ class YtDlpDownloader:
 
     def comments(self, url: str, limit: int = MAX_COMMENTS) -> list[dict]:
         validate_external_url(url)
+        ensure_supported_video_platform(url)
         yt_dlp = self._load()
         with yt_dlp.YoutubeDL(self._opts(skip_download=True, getcomments=True)) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -209,6 +226,7 @@ class YtDlpDownloader:
 
     def _download(self, url: str, workdir: Path, *, kind: str) -> Path | None:
         validate_external_url(url)
+        ensure_supported_video_platform(url)
         yt_dlp = self._load()
         template = str(Path(workdir) / f"{kind}.%(ext)s")
         limit = MAX_AUDIO_BYTES if kind == "audio" else MAX_VIDEO_BYTES
@@ -507,6 +525,12 @@ class VideoPipeline:
         title_hint: str = "",
         text_hint: str = "",
     ) -> VideoEnrichment:
+        # Platform whitelist gate FIRST: no temp directory, no DNS and no
+        # yt-dlp call for unsupported URLs — including legacy captures
+        # queued before intake validation existed. The SSRF check of the
+        # initial URL follows; redirects inside yt-dlp still require an
+        # egress filter (Stage 9), so SSRF is not claimed solved here.
+        ensure_supported_video_platform(url)
         await async_validate_external_url(url)
         workdir = await self._workdir()
         client = self.http_client or httpx.AsyncClient(timeout=20)

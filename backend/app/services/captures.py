@@ -18,7 +18,11 @@ from app.core.time import DEFAULT_TIMEZONE, to_utc, utc_now
 from app.db.models import Capture, Entry
 from app.db.repositories import EntryRepository, HabitRepository, TaskRepository
 from app.services.entries import EntryService
-from app.services.video import VideoEnrichment, VideoPipeline
+from app.services.video import (
+    VideoEnrichment,
+    VideoPipeline,
+    ensure_supported_video_platform,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +412,10 @@ class VideoCaptureProcessor:
         safe_path = await async_validate_capture_path(file_path) if file_path else None
         file_size: int | None = None
         if url:
+            # Whitelist gate before any network/DNS work: legacy captures
+            # with unsupported platform URLs fail here and the worker
+            # marks them failed without downloading anything.
+            ensure_supported_video_platform(url)
             await async_validate_external_url(url)
         elif safe_path:
             stat = await asyncio.to_thread(safe_path.stat)
