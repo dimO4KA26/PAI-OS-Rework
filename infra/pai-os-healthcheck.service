@@ -1,0 +1,7 @@
+[Unit]
+Description=PAI-OS backend healthcheck (/api/health)
+After=pai-os-backend.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/pai-os/infra/healthcheck.sh

@@ -1,0 +1,12 @@
+[Unit]
+Description=Install PAI-OS egress firewall rules for the backend user
+After=network.target nftables.service
+Wants=nftables.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'nft delete table inet pai_egress 2>/dev/null || true; exec nft -f /etc/nftables.d/pai-egress.nft'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

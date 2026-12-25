@@ -100,27 +100,28 @@
 
 \## Этап 8 — Frontend Mini App (React 19 + TS + Tailwind v4) (`feat/frontend`)
 
-\- \[ ] Каркас + единый `getInitDataRaw()` + рабочая кнопка «Повторить» при ошибках + версия из `VERSION` / `/api/health`.
+\- \[x] Каркас + единый `getInitDataRaw()` + рабочая кнопка «Повторить» при ошибках + версия из `VERSION` / `/api/health`.
 
-\- \[ ] `Сегодня` (задачи, 2 графика рядом, привычки, кэшируемая ИИ-выжимка, версия).
+\- \[x] `Сегодня` (задачи, 2 графика рядом, привычки, кэшируемая ИИ-выжимка, версия).
 
-\- \[ ] `План` (4 подвкладки: Активные, Чем заняться, Выполненные, Просроченные с переносом даты).
+\- \[x] `План` (4 подвкладки: Активные, Чем заняться, Выполненные, Просроченные с переносом даты).
 
-\- \[ ] `База` (Недавние + FTS, Видео, Фильмы с постерами, Товары с топ-5 Молдова).
+\- \[x] `База` (Недавние + FTS, Видео, Фильмы с постерами, Товары с топ-5 Молдова).
 
-\- \[ ] `Прогресс` (Тренировки с RIR/сном/ИИ-тренером + защита черновика при «Назад», Привычки + заметки, Мини-календарь heatmap, Screen Time).
+\- \[x] `Прогресс` (Тренировки с RIR/сном/ИИ-тренером + защита черновика при «Назад», Привычки + заметки, Мини-календарь heatmap, Screen Time).
 
-\- \[ ] `+` CaptureSheet (реальные Текст / Ссылка / Фото / Голос через `MediaRecorder`).
+\- \[x] `+` CaptureSheet (реальные Текст / Ссылка / Фото / Голос через `MediaRecorder`).
 
-\- \[ ] Проверки: `tsc --noEmit` и `vite build` без ошибок, нет заглушек и `prompt()`.
+\- \[x] Проверки: `tsc --noEmit` и `vite build` без ошибок, нет заглушек и `prompt()`.
 
 
 
 \## Этап 9 — Деплой на Oracle `VM.Standard.E2.1.Micro` (`feat/deploy`)
 
-\- \[ ] `infra/`: `setup\_ubuntu.sh` (2 ГБ swap, Python venv, Caddy/Nginx HTTPS), `systemd` unit, скрипт деплоя (собирает `frontend/dist` локально и копирует на VM), безопасный SQLite `.backup()` с раздельной ротацией `\*.db` и `\*.json`.
+\- \[x] `infra/`: `setup\_ubuntu.sh` (2 ГБ swap, Python venv, Caddy HTTPS), `egress-rules.sh` (nftables-блок исходящих соединений backend), `Caddyfile` (лимит 32 МБ на `/api/v1/captures/upload`, запрет `/docs` в production), systemd-юниты (+ healthcheck на `/api/health`), `backup.sh`/`restore.sh` (SQLite `.backup()`, раздельная ротация `\*.db` и `\*.json`), `deploy.sh` (frontend собирается локально и копируется на VM).
 
-\- \[ ] `docs/AI\_KEYS\_SETUP.md`: пошаговая инструкция получения бесплатных ключей Google AI Studio, Groq и TMDB.
+\- \[x] `docs/AI\_KEYS\_SETUP.md`: пошаговая инструкция получения бесплатных ключей Google AI Studio, Groq, OpenRouter и TMDB; `docs/PRODUCTION_CHECKLIST.md`; `README.md` (архитектура, локальный запуск, деплой, бэкапы, агенты).
 
 \- \[ ] Финальная smoke-проверка на сервере и тег `v1.0.0`.
+\> Этап 9 закрывается после реального live smoke-теста на Oracle VM (см. `docs/PRODUCTION_CHECKLIST.md`).
 

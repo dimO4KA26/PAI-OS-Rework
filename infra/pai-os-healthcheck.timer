@@ -1,0 +1,11 @@
+[Unit]
+Description=Run PAI-OS backend healthcheck every minute
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=10s
+Unit=pai-os-healthcheck.service
+
+[Install]
+WantedBy=timers.target

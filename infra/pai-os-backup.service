@@ -1,0 +1,10 @@
+[Unit]
+Description=PAI-OS SQLite backup (.backup + integrity_check)
+After=pai-os-backend.service
+
+[Service]
+Type=oneshot
+User=pai
+Group=pai
+EnvironmentFile=/etc/pai-os/backend.env
+ExecStart=/opt/pai-os/infra/backup.sh

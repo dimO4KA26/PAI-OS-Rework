@@ -1,0 +1,43 @@
+# Caddyfile для Personal AI OS (Этап 9).
+# Переменные PAI_DOMAIN и PAI_ACME_EMAIL берутся из /etc/pai-os/caddy.env
+# (их создаёт infra/setup_ubuntu.sh, служба caddy читает их через drop-in
+# /etc/systemd/system/caddy.service.d/10-pai-os.conf).
+#
+# Проверка синтаксиса:  sudo caddy validate --config /etc/caddy/Caddyfile
+# Важно: request_body требует Caddy >= 2.10 (setup ставит актуальную stable-версию).
+
+{
+	email {$PAI_ACME_EMAIL}
+}
+
+{$PAI_DOMAIN} {
+	root * /var/www/pai-os/frontend
+	encode zstd gzip
+
+	# Лимит multipart-запроса на загрузку фото/голоса (30–35 МБ).
+	@upload path /api/v1/captures/upload*
+	request_body @upload {
+		max_size 32MB
+	}
+
+	# В production автодокументация FastAPI запрещена (приложение её тоже выключает).
+	@docs path /docs /redoc /openapi.json /openapi.json/*
+	# API и Telegram webhook.
+	@api path /api/* /webhook
+
+	# route выполняет директивы в буквальном порядке (без сортировки Caddy):
+	# сначала API/webhook, потом запрет /docs, и только затем SPA-фолбэк.
+	route {
+		reverse_proxy @api 127.0.0.1:8000 {
+			# Корректные X-Forwarded-Proto / X-Forwarded-Host / Host
+			# (uvicorn запущен с --proxy-headers).
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+			header_up Host {host}
+			flush_interval -1
+		}
+		respond @docs 404
+		try_files {path} /index.html
+		file_server
+	}
+}
