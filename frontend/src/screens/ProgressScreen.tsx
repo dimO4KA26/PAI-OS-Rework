@@ -11,6 +11,7 @@ import { BottomSheet } from '../components/BottomSheet'
 import { CalendarDetails } from '../components/CalendarDetails'
 import { EmptyState } from '../components/EmptyState'
 import { ErrorState } from '../components/ErrorState'
+import { AddButton } from '../components/FormControls'
 import { HabitsDetails } from '../components/HabitsDetails'
 import { SkeletonBlock } from '../components/LoadingSkeleton'
 import { ScreenTimeDetails } from '../components/ScreenTimeDetails'
@@ -47,6 +48,7 @@ export function ProgressScreen() {
   const screenTimeQuery = useScreenTimeCombinedQuery(today)
   const [detail, setDetail] = useState<ProgressDetail | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
+  const [detailCreate, setDetailCreate] = useState(false)
 
   const latestWorkout = getLatestWorkout(workoutsQuery.data ?? [])
   const habits = habitsQuery.data ?? []
@@ -74,9 +76,11 @@ export function ProgressScreen() {
   const calendarError = currentCalendarQuery.isError ? currentCalendarQuery.error : previousCalendarQuery.isError ? previousCalendarQuery.error : null
   const calendarLoading = currentCalendarQuery.isPending || previousCalendarQuery.isPending
 
-  const openDetail = (next: ProgressDetail) => {
+  /** `create` opens the sheet straight on the «add» form. */
+  const openDetail = (next: ProgressDetail, create = false) => {
     triggerHaptic('selection')
     setDetail(next)
+    setDetailCreate(create)
     setDetailOpen(true)
   }
   const retryHabits = () => {
@@ -116,7 +120,12 @@ export function ProgressScreen() {
               {latestWorkout.duration_seconds !== null && <p className="num mt-2 text-[11px] text-[#34D399]">{formatDurationRu(latestWorkout.duration_seconds)}</p>}
             </div>
           ) : (
-            <EmptyState compact icon={Dumbbell} title="Пока нет сессий" description="Данные появятся после тренировки." />
+            <EmptyState
+              compact
+              icon={Dumbbell}
+              title="Пока нет сессий"
+              action={<AddButton onClick={() => openDetail('workout', true)}>Добавить</AddButton>}
+            />
           )}
         </ProgressCard>
 
@@ -141,7 +150,12 @@ export function ProgressScreen() {
               <p className="mt-2 truncate text-[11px] text-[#9CA3AF]">{habits[0]?.name}{habits.length > 1 ? ` и ещё ${habits.length - 1}` : ''}</p>
             </div>
           ) : (
-            <EmptyState compact icon={Flame} title="Привычек нет" description="Добавьте привычку в backend." />
+            <EmptyState
+              compact
+              icon={Flame}
+              title="Привычек нет"
+              action={<AddButton onClick={() => openDetail('habits', true)}>Добавить</AddButton>}
+            />
           )}
         </ProgressCard>
 
@@ -199,8 +213,8 @@ export function ProgressScreen() {
         onClose={() => setDetailOpen(false)}
         title={detail ? DETAIL_TITLES[detail] : 'Прогресс'}
       >
-        {detail === 'workout' && <WorkoutDetails />}
-        {detail === 'habits' && <HabitsDetails />}
+        {detail === 'workout' && <WorkoutDetails startCreating={detailCreate} />}
+        {detail === 'habits' && <HabitsDetails startCreating={detailCreate} />}
         {detail === 'calendar' && <CalendarDetails />}
         {detail === 'screenTime' && <ScreenTimeDetails today={today} open={detailOpen} />}
       </BottomSheet>

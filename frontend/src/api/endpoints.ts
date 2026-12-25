@@ -4,8 +4,11 @@ import type {
   CaptureCreateInput,
   CaptureOut,
   EntryOut,
+  ExerciseCreateInput,
+  ExerciseOut,
   HabitCalendarOut,
   HabitCheckinOut,
+  HabitCreateInput,
   HabitNoteOut,
   HabitOut,
   HealthResponse,
@@ -17,6 +20,7 @@ import type {
   TaskTab,
   TaskUpdateInput,
   TodaySummaryOut,
+  WorkoutSessionCreateInput,
   WorkoutSessionOut,
 } from './types'
 
@@ -142,9 +146,29 @@ export const api = {
     return apiClient.get<WorkoutSessionOut[]>('/workouts/sessions', { signal })
   },
 
+  // POST /api/v1/workouts/sessions
+  createWorkoutSession(payload: WorkoutSessionCreateInput): Promise<WorkoutSessionOut> {
+    return apiClient.post<WorkoutSessionOut>('/workouts/sessions', payload)
+  },
+
+  // GET /api/v1/workouts/exercises
+  listExercises(signal?: AbortSignal): Promise<ExerciseOut[]> {
+    return apiClient.get<ExerciseOut[]>('/workouts/exercises', { signal })
+  },
+
+  // POST /api/v1/workouts/exercises
+  createExercise(payload: ExerciseCreateInput): Promise<ExerciseOut> {
+    return apiClient.post<ExerciseOut>('/workouts/exercises', payload)
+  },
+
   // GET /api/v1/habits
   listHabits(signal?: AbortSignal): Promise<HabitOut[]> {
     return apiClient.get<HabitOut[]>('/habits', { signal })
+  },
+
+  // POST /api/v1/habits
+  createHabit(payload: HabitCreateInput): Promise<HabitOut> {
+    return apiClient.post<HabitOut>('/habits', payload)
   },
 
   // GET /api/v1/habits/calendar?month=YYYY-MM

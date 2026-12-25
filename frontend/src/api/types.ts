@@ -178,6 +178,48 @@ export interface CaptureCreateInput {
   title?: string | null
 }
 
+export type WeightMode = 'bodyweight' | 'weighted' | 'assisted' | 'external'
+export type MuscleGroup = 'chest' | 'back' | 'shoulders' | 'arms' | 'legs' | 'core'
+export type MovementPattern = 'push' | 'pull' | 'legs' | 'core'
+
+/** Row of GET /api/v1/workouts/exercises (ExerciseOut). */
+export interface ExerciseOut {
+  id: number
+  name: string
+  weight_mode: WeightMode | string
+  muscle_group: MuscleGroup | string
+  movement_pattern: MovementPattern | string
+  created_at: string
+  updated_at: string
+}
+
+/** Body of POST /api/v1/workouts/exercises (ExerciseCreate). */
+export interface ExerciseCreateInput {
+  name: string
+  weight_mode: WeightMode
+  muscle_group: MuscleGroup
+  movement_pattern: MovementPattern
+}
+
+/** One set inside POST /api/v1/workouts/sessions (SetIn). */
+export interface WorkoutSetInput {
+  exercise_id: number
+  reps: number
+  added_weight_kg: number
+  rir: number | null
+}
+
+/** Body of POST /api/v1/workouts/sessions (SessionCreate). */
+export interface WorkoutSessionCreateInput {
+  date: string
+  duration_seconds: number | null
+  body_weight_kg: number | null
+  sleep_hours: number | null
+  sleep_quality: number | null
+  notes: string | null
+  sets: WorkoutSetInput[]
+}
+
 export interface WorkoutSetOut {
   exercise_id: number
   reps: number
@@ -265,6 +307,12 @@ export interface HabitOut {
   done_today: boolean
   created_at: string
   updated_at: string
+}
+
+/** Body of POST /api/v1/habits (HabitCreate). */
+export interface HabitCreateInput {
+  name: string
+  description?: string | null
 }
 
 export interface HabitNoteOut {
