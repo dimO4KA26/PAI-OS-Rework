@@ -1,6 +1,7 @@
 """Capture intake: JSON captures, multipart uploads and re-enrichment."""
 
 import socket
+from pathlib import Path
 
 import httpx
 import pytest
@@ -203,6 +204,96 @@ async def test_upload_requires_owner(database, capture_paths):
         )
         assert response.status_code == 401
     assert list(capture_paths[1].iterdir()) == []
+
+
+async def issue_device_token(database, name="iPhone"):
+    """Register the owner's device and return a fresh Bearer token."""
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        device = await DeviceRepository(session).register(owner.id, name)
+        token = await DeviceRepository(session).issue_token(device)
+        return token, device.id
+
+
+@pytest.mark.asyncio
+async def test_device_token_can_upload_voice_and_photo(database, capture_paths):
+    uploads = capture_paths[1]
+    token, _device_id = await issue_device_token(database)
+    app = make_app(database)
+    headers = {"Authorization": f"Bearer {token}"}
+    # iPhone Shortcuts spell the AAC/MP4 voice memo differently, and sometimes
+    # send no Content-Type at all (only the `.m4a` extension is left).
+    voice_variants = [
+        ("voice.m4a", "audio/mp4", "audio/mp4"),
+        ("voice.m4a", "audio/x-m4a", "audio/x-m4a"),
+        ("voice.m4a", "audio/m4a", "audio/m4a"),
+        ("voice.aac", "audio/aac", "audio/aac"),
+        # Empty Content-Type: only the `.m4a` extension is left.
+        ("voice.m4a", "", "audio/mp4"),
+    ]
+    capture_ids: list[tuple[int, str]] = []
+    async with client_for(app) as client:
+        for filename, content_type, stored_mime in voice_variants:
+            voice = await client.post(
+                "/api/v1/captures/upload",
+                data={"kind": "voice", "caption": "надиктовал"},
+                files={"file": (filename, b"ID3voice", content_type)},
+                headers=headers,
+            )
+            assert voice.status_code == 201, (content_type, voice.text)
+            assert voice.json()["source"] == "voice"
+            assert voice.json()["status"] == "pending"
+            capture_ids.append((voice.json()["id"], stored_mime))
+
+        photo = await client.post(
+            "/api/v1/captures/upload",
+            data={"kind": "photo"},
+            files={"file": ("IMG_0001.HEIC", b"\x00\x00heic", "image/heic")},
+            headers=headers,
+        )
+        assert photo.status_code == 201, photo.text
+        assert photo.json()["source"] == "photo"
+        assert photo.json()["status"] == "pending"
+        capture_ids.append((photo.json()["id"], "image/heic"))
+
+    assert len(list(uploads.iterdir())) == len(voice_variants) + 1
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        for capture_id, stored_mime in capture_ids:
+            capture = await CaptureRepository(session).get(capture_id)
+            assert capture is not None
+            assert capture.user_id == owner.id
+            assert capture.status == "pending"
+            if capture.source == "voice":
+                assert capture.payload["audio"]["mime_type"] == stored_mime
+                assert Path(capture.payload["audio"]["path"]).exists()
+            else:
+                assert capture.payload["mime_type"] == stored_mime
+
+
+@pytest.mark.asyncio
+async def test_upload_rejects_revoked_device_and_missing_auth(database, capture_paths):
+    uploads = capture_paths[1]
+    token, device_id = await issue_device_token(database)
+    async with session_scope(database) as session:
+        owner = await UserRepository(session).get_or_create(123)
+        assert await DeviceRepository(session).revoke(device_id, owner.id)
+    app = make_app(database)
+    async with client_for(app) as client:
+        revoked = await client.post(
+            "/api/v1/captures/upload",
+            data={"kind": "voice"},
+            files={"file": ("voice.m4a", b"ID3voice", "audio/mp4")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert revoked.status_code == 401
+        anonymous = await client.post(
+            "/api/v1/captures/upload",
+            data={"kind": "voice"},
+            files={"file": ("voice.m4a", b"ID3voice", "audio/mp4")},
+        )
+        assert anonymous.status_code == 401
+    assert list(uploads.iterdir()) == []
 
 
 @pytest.mark.asyncio
