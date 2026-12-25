@@ -118,10 +118,13 @@ install -m 0644 "$SCRIPT_DIR/pai-os-healthcheck.timer" /etc/systemd/system/pai-o
 install -m 0644 "$SCRIPT_DIR/pai-os-backup.service" /etc/systemd/system/pai-os-backup.service
 install -m 0644 "$SCRIPT_DIR/pai-os-backup.timer" /etc/systemd/system/pai-os-backup.timer
 install -m 0644 "$SCRIPT_DIR/pai-os-egress.service" /etc/systemd/system/pai-os-egress.service
-install -m 0755 "$SCRIPT_DIR/healthcheck.sh" "$APP_DIR/infra/healthcheck.sh"
-install -m 0755 "$SCRIPT_DIR/backup.sh" "$APP_DIR/infra/backup.sh"
-install -m 0755 "$SCRIPT_DIR/restore.sh" "$APP_DIR/infra/restore.sh"
-install -m 0755 "$SCRIPT_DIR/egress-rules.sh" "$APP_DIR/infra/egress-rules.sh"
+for _script in healthcheck.sh backup.sh restore.sh egress-rules.sh; do
+  if [ "$(readlink -f "$SCRIPT_DIR/$_script")" = "$(readlink -f "$APP_DIR/infra/$_script")" ]; then
+    chmod 0755 "$APP_DIR/infra/$_script"
+  else
+    install -m 0755 "$SCRIPT_DIR/$_script" "$APP_DIR/infra/$_script"
+  fi
+done
 systemctl daemon-reload
 systemctl enable pai-os-backend.service >/dev/null
 systemctl enable pai-os-healthcheck.timer >/dev/null
