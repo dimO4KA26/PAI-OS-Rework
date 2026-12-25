@@ -112,6 +112,8 @@
 
 \- \[x] `+` CaptureSheet (реальные Текст / Ссылка / Фото / Голос через `MediaRecorder`).
 
+\- \[x] `Прогресс`: создание привычек и тренировок прямо в Mini App (формы под `POST /habits`, `/workouts/exercises`, `/workouts/sessions`; черновик тренировки не теряется при закрытии шторки).
+
 \- \[x] Проверки: `tsc --noEmit` и `vite build` без ошибок, нет заглушек и `prompt()`.
 
 

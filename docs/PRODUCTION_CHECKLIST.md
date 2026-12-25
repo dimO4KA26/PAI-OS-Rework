@@ -30,7 +30,7 @@ journalctl -u pai-os-backend -n 50        # без трейсов и секре�
 - [ ] `pai-os-backend` активен, потребление памяти не подходит к 512 МБ.
 - [ ] `systemctl is-enabled pai-os-backend.service` → `enabled`; `is-active` для caddy,
       healthcheck и backup таймеров → `active`.
-- [ ] `/api/health` отдаёт `{"status":"ok","version":"1.0.0",...}`.
+- [ ] `/api/health` отдаёт `{"status":"ok","version":"1.0.1",...}`.
 - [ ] `/docs`, `/redoc`, `/openapi.json` — 404 (в production запрещены).
 - [ ] Backend не стартует без таблицы egress-правил: в unit стоит
       `ExecStartPre=+/bin/sh -c 'nft list table inet pai_egress >/dev/null'`.
@@ -45,7 +45,7 @@ journalctl -u pai-os-backend -n 50        # без трейсов и секре�
 ### 2.2 Mini App
 
 - [ ] Откройте Mini App через кнопку меню бота.
-- [ ] Вкладка «Сегодня» загрузилась; внизу видна версия `v1.0.0 · <sha>`.
+- [ ] Вкладка «Сегодня» загрузилась; внизу видна версия `v1.0.1 · <sha>`.
 
 ### 2.3 ИИ-сводка
 
