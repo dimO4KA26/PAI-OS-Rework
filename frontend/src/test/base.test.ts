@@ -3,7 +3,9 @@ import type { EntryOut } from '../api/types'
 import {
   cleanVideoContent,
   entryCardPreviewText,
+  entryDetailComments,
   entryDetailSections,
+  failedVideoMessage,
   filterBaseEntries,
   formatEntryPrice,
 } from '../lib/base'
@@ -171,6 +173,72 @@ describe('entryDetailSections for non-video entries stays unchanged', () => {
       { label: 'Выжимка', value: 'Кратко' },
       { label: 'Содержимое', value: 'Полный текст' },
     ])
+  })
+})
+
+describe('entryDetailComments', () => {
+  const stored = [{ author: 'a', text: 'круто' }, 'второй комментарий']
+
+  it('hides comments for video entries, even ones saved with comments', () => {
+    expect(
+      entryDetailComments(entry({ kind: 'video', metadata: { comments: stored } })),
+    ).toEqual([])
+  })
+
+  it('keeps comments for other kinds unchanged', () => {
+    expect(
+      entryDetailComments(entry({ kind: 'note', metadata: { comments: stored } })),
+    ).toEqual(['круто', 'второй комментарий'])
+    expect(entryDetailComments(entry({ kind: 'note', metadata: {} }))).toEqual([])
+  })
+})
+
+describe('failedVideoMessage', () => {
+  it('explains the YouTube not-a-bot wall on a failed video card', () => {
+    const message = failedVideoMessage(
+      entry({
+        kind: 'video',
+        url: 'https://www.youtube.com/shorts/abc123',
+        metadata: {
+          enrichment_status: 'failed',
+          enrichment_error: "ERROR: Sign in to confirm you're not a bot",
+        },
+      }),
+    )
+    expect(message).toContain('YouTube запросил проверку «не бот» на сервере')
+    expect(message).toContain('cookies')
+    expect(failedVideoMessage(
+      entry({
+        kind: 'video',
+        metadata: {
+          enrichment_status: 'failed',
+          enrichment_errors: { metadata: { message: '...not a bot...' } },
+        },
+      }),
+    )).toContain('не бот')
+  })
+
+  it('falls back to a generic reason for other failed videos', () => {
+    expect(
+      failedVideoMessage(
+        entry({
+          kind: 'video',
+          metadata: { enrichment_status: 'failed', enrichment_error: 'yt-dlp is not installed' },
+        }),
+      ),
+    ).toBe('Не удалось загрузить видео с платформы. Попробуй открыть оригинал.')
+  })
+
+  it('stays null for non-video entries and non-failed videos', () => {
+    expect(
+      failedVideoMessage(
+        entry({ kind: 'note', metadata: { enrichment_status: 'failed', enrichment_error: 'not a bot' } }),
+      ),
+    ).toBeNull()
+    expect(
+      failedVideoMessage(entry({ kind: 'video', metadata: { enrichment_status: 'done' } })),
+    ).toBeNull()
+    expect(failedVideoMessage(entry({ kind: 'video', metadata: {} }))).toBeNull()
   })
 })
 
