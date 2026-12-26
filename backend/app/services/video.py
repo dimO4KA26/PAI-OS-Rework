@@ -128,7 +128,9 @@ SLIDE_PROMPT = (
 )
 SUMMARY_PROMPT = (
     "Составь выжимку видео строго по фактам. Ответь только JSON с полями "
-    "description (короткое описание, 1 предложение), summary (выжимка 3-6 пунктов), "
+    "description (1 короткое предложение — суть видео), "
+    "summary (2–4 коротких пункта списком строк; максимум по 1 короткому "
+    "предложению в каждом пункте, без воды и повторов), "
     "tags (3-8 коротких тегов, это темы видео, а не названия полей).\n"
     "Опирайся только на заголовок, описание автора, транскрибацию, текст слайдов "
     "и комментарии ниже. Не придумывай факты.\n"
@@ -726,6 +728,116 @@ def _text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _is_url_only(value: object) -> bool:
+    """True when the whole value is just one bare http(s) URL, nothing else."""
+    text = _text(value)
+    return bool(text) and re.fullmatch(r"https?://\S+", text, flags=re.IGNORECASE) is not None
+
+
+def _strip_bare_url(value: object, url: str | None = None) -> str:
+    """Text without a bare URL: drop the exact ``url`` and URL-only lines.
+
+    A user note written next to the link («ссылка + мой комментарий») keeps
+    the note; a value consisting of the URL alone becomes empty. Internal
+    whitespace of each kept line is collapsed so removing an inline URL
+    cannot leave dangling double spaces.
+    """
+    text = _text(value)
+    if not text:
+        return ""
+    if url:
+        text = text.replace(url, " ")
+    lines: list[str] = []
+    for line in text.splitlines():
+        cleaned = " ".join(line.split())
+        if not cleaned or _is_url_only(cleaned):
+            continue
+        lines.append(cleaned)
+    return "\n".join(lines).strip()
+
+
+def _summary_text(value: object) -> str:
+    """Compact summary from a string or a list of strings.
+
+    ``list[str]`` points become at most four ``• …`` lines (empty and
+    URL-only items are skipped) — the model often answers with a JSON
+    array, and dropping it used to fall back to the raw description/URL.
+    A plain one-line string is returned as-is; a URL-only string is never
+    used as a summary.
+    """
+    items: list[object]
+    if isinstance(value, list | tuple):
+        items = list(value)
+    elif isinstance(value, str) and "\n" in value.strip():
+        items = list(value.strip().splitlines())
+    elif isinstance(value, str):
+        text = value.strip()
+        return "" if _is_url_only(text) else text
+    else:
+        return ""
+    points: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.split())
+        cleaned = re.sub(r"^(?:[•*\-–—·]|\d+[.)])\s*", "", cleaned).strip()
+        if not cleaned or _is_url_only(cleaned):
+            continue
+        points.append(cleaned)
+        if len(points) >= 4:
+            break
+    return "\n".join(f"• {point}" for point in points)
+
+
+_GENERIC_VIDEO_TITLE_PATTERNS = (
+    re.compile(
+        r"(?:tiktok|instagram|youtube|facebook)"
+        r"(?:\s+(?:video|post|reel|short|clip|photo|image)s?)?"
+        r"\s*(?:#\s*)?\d[\d_\-]*\s*\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:tiktok|instagram|youtube|facebook)\s+(?:video|post|reel|short|clip|photo|image)s?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:video|post|reel|short|clip)\s*#\s*\d[\d_\-]*\s*\.?", re.IGNORECASE),
+    re.compile(r"#\d[\d_\-]*"),
+    # The pipeline's own placeholder when yt-dlp returns no title at all.
+    re.compile(r"(?:видео|video|ролик)", re.IGNORECASE),
+)
+
+
+def _is_generic_video_title(value: object) -> bool:
+    """True for empty/URL-only titles and yt-dlp service templates.
+
+    Covers the prod case ``TikTok video #7723288837308370215`` and similar
+    ``Instagram video/post …`` stubs, while real titles that merely mention
+    a platform (with actual words after it) stay untouched.
+    """
+    text = _text(value)
+    if not text or _is_url_only(text):
+        return True
+    return any(pattern.fullmatch(text) for pattern in _GENERIC_VIDEO_TITLE_PATTERNS)
+
+
+def _truncate_video_title(value: object, limit: int = 120) -> str:
+    """Short caption trimmed to ``limit`` chars at a sentence/word boundary."""
+    text = " ".join(_text(value).split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    sentence_end = max(
+        (match.end() for match in re.finditer(r"[.!?…](?=\s|$)", cut)),
+        default=0,
+    )
+    if sentence_end >= 40:
+        return cut[:sentence_end].strip()
+    word_cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:—-–")
+    if not word_cut:
+        return text[: limit - 1].rstrip() + "…"
+    return word_cut + "…"
+
+
 def is_service_tag(tag: str) -> bool:
     """True for meta tags about the pipeline itself ("нет слайдов", "Thank you")."""
     normalized = " ".join(_normalized_words(tag))
@@ -1228,8 +1340,8 @@ class VideoPipeline:
             except Exception as exc:
                 _error(errors, "metadata", exc)
                 return VideoEnrichment(
-                    title=title_hint or "Видео",
-                    description=text_hint,
+                    title=_strip_bare_url(title_hint, url) or "Видео",
+                    description=_strip_bare_url(text_hint, url),
                     status="failed",
                     errors=errors,
                     metadata={
@@ -1241,7 +1353,11 @@ class VideoPipeline:
                 )
             info = info if isinstance(info, dict) else {}
             title = _text(info.get("title")) or title_hint or "Видео"
-            description = _text(info.get("description")) or text_hint
+            # A bare URL (the usual case when the user just sent the link)
+            # must never become the author description / summary fallback.
+            description = _strip_bare_url(info.get("description"), url) or _strip_bare_url(
+                text_hint, url
+            )
             slides = _image_urls(info)
             transcript = ""
             slide_texts: list[str] = []
@@ -1278,11 +1394,25 @@ class VideoPipeline:
                     "summary": NOTHING_RECOGNIZED_TEXT,
                 }
                 steps["text"] = {"provider": None, "model": None, "status": "skipped"}
-            summary = _text(data.get("summary")) or description or transcript[:500]
+            summary = (
+                _summary_text(data.get("summary"))
+                or _strip_bare_url(description, url)
+                or transcript[:500]
+            )
             tags = _tags(data.get("tags"))
-            short_description = _text(data.get("description")) or description
+            short_description = _strip_bare_url(data.get("description"), url) or _strip_bare_url(
+                description, url
+            )
+            final_title = title
+            if (
+                _is_generic_video_title(title)
+                and short_description
+                and short_description.strip() != NOTHING_RECOGNIZED_TEXT
+                and not _is_generic_video_title(short_description)
+            ):
+                final_title = _truncate_video_title(short_description)
             if errors:
-                status = "partial" if (title or transcript or slide_texts) else "failed"
+                status = "partial" if (final_title or transcript or slide_texts) else "failed"
             metadata = {
                 "original_url": url,
                 "platform": platform_for(url),
@@ -1320,7 +1450,7 @@ class VideoPipeline:
             if errors:
                 metadata["enrichment_errors"] = errors
             return VideoEnrichment(
-                title=title,
+                title=final_title,
                 description=short_description,
                 summary=summary,
                 tags=tags,

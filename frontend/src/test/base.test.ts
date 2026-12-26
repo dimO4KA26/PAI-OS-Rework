@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { EntryOut } from '../api/types'
-import { filterBaseEntries, formatEntryPrice } from '../lib/base'
+import {
+  cleanVideoContent,
+  entryCardPreviewText,
+  entryDetailSections,
+  filterBaseEntries,
+  formatEntryPrice,
+} from '../lib/base'
 
 function entry(overrides: Partial<EntryOut> = {}): EntryOut {
   return {
@@ -55,5 +61,140 @@ describe('filterBaseEntries', () => {
     expect(formatEntryPrice(entries[2])).toBe('1 200 MDL')
     expect(formatEntryPrice(entry({ price: 10 }))).toBe('10')
     expect(formatEntryPrice(entry())).toBe('Цена не указана')
+  })
+})
+
+const VIDEO_URL = 'https://www.tiktok.com/@user/video/7723288837308370215'
+
+describe('entryDetailSections for video', () => {
+  it('shows clean content once: no URL line, no duplicate transcript, no description repeating the title', () => {
+    const sections = entryDetailSections(
+      entry({
+        kind: 'video',
+        title: 'Короткое описание видео про пасту',
+        url: VIDEO_URL,
+        summary: '• Сварить пасту.\n• Сделать соус.',
+        // Old card: the raw link was stored as the first content line and
+        // the transcript also lived in metadata (shown twice before).
+        content: `${VIDEO_URL}\n\nЧистая транскрибация про пасту`,
+        description: 'Короткое описание видео про пасту',
+        metadata: { transcript: 'Чистая транскрибация про пасту' },
+      }),
+    )
+    expect(sections.map((section) => section.label)).toEqual(['Выжимка', 'Содержимое'])
+    expect(sections[1].value).toBe('Чистая транскрибация про пасту')
+  })
+
+  it('hides a bare-link summary and still keeps the user note from old content', () => {
+    const sections = entryDetailSections(
+      entry({
+        kind: 'video',
+        title: 'Видео',
+        url: VIDEO_URL,
+        summary: VIDEO_URL,
+        content: `${VIDEO_URL}\nМой комментарий\n\nТекст речи`,
+        metadata: { transcript: 'Текст речи' },
+      }),
+    )
+    expect(sections).toEqual([{ label: 'Содержимое', value: 'Мой комментарий\n\nТекст речи' }])
+  })
+
+  it('falls back to metadata transcript when content is empty after URL cleaning', () => {
+    const article = entryDetailSections(
+      entry({
+        kind: 'video',
+        title: 'Видео',
+        url: VIDEO_URL,
+        summary: '• Главная мысль.',
+        content: VIDEO_URL,
+        metadata: { transcript: 'Текст из metadata' },
+      }),
+    )
+    expect(article).toEqual([
+      { label: 'Выжимка', value: '• Главная мысль.' },
+      { label: 'Содержимое', value: 'Текст из metadata' },
+    ])
+  })
+
+  it('keeps a real description that differs from the title, after Содержимое', () => {
+    const sections = entryDetailSections(
+      entry({
+        kind: 'video',
+        title: 'Заголовок',
+        url: VIDEO_URL,
+        summary: '',
+        content: 'Транскрибация',
+        description: 'Отдельное описание автора',
+        metadata: { transcript: 'Транскрибация' },
+      }),
+    )
+    expect(sections.map((section) => section.label)).toEqual(['Содержимое', 'Описание'])
+  })
+
+  it('cleanVideoContent only drops the line matching the entry URL', () => {
+    expect(cleanVideoContent(`хвост\n${VIDEO_URL}\nречь`, VIDEO_URL)).toBe('хвост\nречь')
+    expect(cleanVideoContent('https://example.com/other\nречь', VIDEO_URL)).toBe(
+      'https://example.com/other\nречь',
+    )
+  })
+})
+
+describe('entryDetailSections for non-video entries stays unchanged', () => {
+  it('keeps the historical order including Транскрипт and Описание even if it repeats the title', () => {
+    const sections = entryDetailSections(
+      entry({
+        kind: 'movie',
+        title: 'Фильм',
+        summary: 'Выжимка',
+        content: 'Содержимое',
+        description: 'Фильм',
+        note: 'Заметка',
+        overview: 'Обзор',
+        metadata: { transcript: 'Транскрипт' },
+      }),
+    )
+    expect(sections.map((section) => section.label)).toEqual([
+      'Выжимка',
+      'Содержимое',
+      'Описание',
+      'Заметка',
+      'Обзор фильма',
+      'Транскрипт',
+    ])
+  })
+
+  it('keeps plain notes untouched', () => {
+    const sections = entryDetailSections(
+      entry({ kind: 'note', title: 'Идея', summary: 'Кратко', content: 'Полный текст' }),
+    )
+    expect(sections).toEqual([
+      { label: 'Выжимка', value: 'Кратко' },
+      { label: 'Содержимое', value: 'Полный текст' },
+    ])
+  })
+})
+
+describe('entryCardPreviewText', () => {
+  it('does not preview an old video card as a raw URL', () => {
+    const text = entryCardPreviewText(
+      entry({
+        kind: 'video',
+        title: 'Короткое описание',
+        url: VIDEO_URL,
+        summary: VIDEO_URL,
+        content: `${VIDEO_URL}\n\nЧистая транскрибация`,
+      }),
+    )
+    expect(text).toBe('Чистая транскрибация')
+    expect(text).not.toContain(VIDEO_URL)
+  })
+
+  it('keeps the historical preview chain for other entries', () => {
+    expect(entryCardPreviewText(entry({ kind: 'note', summary: 'Кратко', content: 'Текст' }))).toBe(
+      'Кратко',
+    )
+    expect(entryCardPreviewText(entry({ kind: 'movie', content: 'Текст фильма' }))).toBe(
+      'Текст фильма',
+    )
   })
 })

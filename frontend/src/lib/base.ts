@@ -86,6 +86,134 @@ export function entryStatusLabel(status: string | null): string | null {
   }
 }
 
+export interface EntryDetailSection {
+  label: string
+  value: string
+}
+
+function metadataTranscript(entry: EntryOut): string {
+  const transcript = entry.metadata.transcript
+  return typeof transcript === 'string' ? transcript : ''
+}
+
+function metadataSlideTexts(entry: EntryOut): string[] {
+  if (!Array.isArray(entry.metadata.slide_texts)) return []
+  return entry.metadata.slide_texts
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/** True when the whole value is just one bare http(s) link, nothing else. */
+export function isBareUrlText(value: string | null | undefined): boolean {
+  return /^https?:\/\/\S+$/i.test((value ?? '').trim())
+}
+
+/**
+ * Remove lines that are exactly the entry URL. Old video cards stored the
+ * link as the first line of ``content``; the user note and the transcript
+ * around it must stay untouched.
+ */
+export function cleanVideoContent(content: string, url: string | null | undefined): string {
+  const target = (url ?? '').trim()
+  if (!target) return content.trim()
+  return content
+    .split('\n')
+    .filter((line) => line.trim() !== target)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Sections of the entry details sheet, in display order.
+ *
+ * Non-video entries keep the historical order and set exactly. Video
+ * entries get the clean card: «Выжимка» (never a bare link), then a single
+ * «Содержимое» with the cleaned content/transcript (never a second
+ * «Транскрипт» block, never the duplicated URL line from old cards), and
+ * «Описание» only when it does not repeat the title.
+ */
+export function entryDetailSections(entry: EntryOut): EntryDetailSection[] {
+  const transcript = metadataTranscript(entry)
+  if (entry.kind !== 'video') {
+    return [
+      { label: 'Выжимка', value: entry.summary },
+      { label: 'Содержимое', value: entry.content },
+      { label: 'Описание', value: entry.description ?? '' },
+      { label: 'Заметка', value: entry.note ?? '' },
+      { label: 'Обзор фильма', value: entry.overview ?? '' },
+      { label: 'Транскрипт', value: transcript },
+    ].filter((section) => Boolean(section.value?.trim()))
+  }
+
+  const sections: EntryDetailSection[] = []
+  const entryUrl = (entry.url ?? '').trim()
+  const summary = (entry.summary ?? '').trim()
+  if (summary && summary !== entryUrl && !isBareUrlText(summary)) {
+    sections.push({ label: 'Выжимка', value: summary })
+  }
+
+  let contentValue = cleanVideoContent(entry.content ?? '', entry.url)
+  const transcriptText = transcript.trim()
+  if (!contentValue) {
+    const parts: string[] = []
+    if (transcriptText) parts.push(transcriptText)
+    const slidesText = metadataSlideTexts(entry).join('\n')
+    if (slidesText && slidesText !== transcriptText) parts.push(slidesText)
+    contentValue = parts.join('\n\n')
+  } else if (transcriptText && !contentValue.includes(transcriptText)) {
+    contentValue = `${contentValue}\n\n${transcriptText}`
+  }
+  if (contentValue.trim()) {
+    sections.push({ label: 'Содержимое', value: contentValue })
+  }
+
+  const description = (entry.description ?? '').trim()
+  if (
+    description &&
+    description !== entry.title.trim() &&
+    description !== entryUrl &&
+    !isBareUrlText(description)
+  ) {
+    sections.push({ label: 'Описание', value: description })
+  }
+  if (entry.note?.trim()) {
+    sections.push({ label: 'Заметка', value: entry.note })
+  }
+  if (entry.overview?.trim()) {
+    sections.push({ label: 'Обзор фильма', value: entry.overview })
+  }
+  return sections
+}
+
+/**
+ * Short preview text under the card title. For other entries this is the
+ * historical summary → content → description → note chain; for video a
+ * bare URL (or the title repeated as description) is skipped so old cards
+ * do not preview as a raw link.
+ */
+export function entryCardPreviewText(entry: EntryOut): string {
+  if (entry.kind !== 'video') {
+    return entry.summary || entry.content || entry.description || entry.note || 'Откройте, чтобы посмотреть детали'
+  }
+  const entryUrl = (entry.url ?? '').trim()
+  const title = entry.title.trim()
+  const candidates = [
+    entry.summary,
+    cleanVideoContent(entry.content ?? '', entry.url),
+    entry.description ?? '',
+    entry.note ?? '',
+  ]
+  for (const candidate of candidates) {
+    const value = candidate.trim()
+    if (value && value !== entryUrl && value !== title && !isBareUrlText(value)) {
+      return candidate
+    }
+  }
+  return 'Откройте, чтобы посмотреть детали'
+}
+
 export function formatEntryPrice(entry: EntryOut): string {
   if (entry.price === null || !Number.isFinite(entry.price)) return 'Цена не указана'
   const price = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })

@@ -36,6 +36,7 @@ from app.services.entries import EntryService
 from app.services.video import (
     VideoEnrichment,
     VideoPipeline,
+    _strip_bare_url,
     ensure_supported_video_platform,
 )
 
@@ -508,7 +509,14 @@ class VideoCaptureProcessor:
             **enrichment.metadata,
         }
         title = (enrichment.title or title_hint or _title(text, "video"))[:512]
-        content = _combine_text(text, enrichment.transcript, "\n".join(enrichment.slide_texts))
+        # Content is the clean transcript (plus slide texts); never seed it
+        # with the bare link itself. A user note typed next to the link
+        # survives with the URL removed. ``enrichment.metadata`` (including
+        # its ``transcript`` key) is stored unchanged below.
+        user_note = _strip_bare_url(text, url)
+        content = _combine_text(
+            user_note, enrichment.transcript, "\n".join(enrichment.slide_texts)
+        )
         entry = await self._save_entry(
             capture,
             session,

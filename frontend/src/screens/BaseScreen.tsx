@@ -23,6 +23,8 @@ import { SkeletonBlock } from '../components/LoadingSkeleton'
 import { triggerHaptic } from '../api/telegram'
 import {
   BASE_TABS,
+  entryCardPreviewText,
+  entryDetailSections,
   entryKindLabel,
   entryStatusLabel,
   filterBaseEntries,
@@ -236,9 +238,18 @@ function EntryCard({ entry, onOpen }: { entry: EntryOut; onOpen: () => void }) {
             {status && <span className="rounded-full bg-[#34D399]/12 px-2 py-0.5 text-[10px] text-[#34D399]">{status}</span>}
             {entry.year && <span className="num text-[10px] text-[#9CA3AF]">{entry.year}</span>}
           </div>
-          <h2 className="mt-1 truncate text-sm font-semibold text-[#F3F4F6]">{entry.title}</h2>
+          <h2
+            className={cn(
+              'mt-1 text-sm font-semibold text-[#F3F4F6]',
+              // A video title is now a short description sentence: let it
+              // wrap to two lines instead of cutting it to a single line.
+              entry.kind === 'video' ? 'line-clamp-2 break-words' : 'truncate',
+            )}
+          >
+            {entry.title}
+          </h2>
           <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#9CA3AF]">
-            {entry.summary || entry.content || entry.description || entry.note || 'Откройте, чтобы посмотреть детали'}
+            {entryCardPreviewText(entry)}
           </p>
           {entry.kind === 'product' && (
             <p className="num mt-2 text-xs font-medium text-[#34D399]">{formatEntryPrice(entry)}</p>
@@ -258,7 +269,6 @@ function EntryCard({ entry, onOpen }: { entry: EntryOut; onOpen: () => void }) {
 function EntryDetails({ entry }: { entry: EntryOut }) {
   const image = entry.poster_url || entry.image_url
   const status = entryStatusLabel(entry.status)
-  const transcript = typeof entry.metadata.transcript === 'string' ? entry.metadata.transcript : null
   const comments = Array.isArray(entry.metadata.comments)
     ? entry.metadata.comments
         .map((comment) => {
@@ -269,14 +279,16 @@ function EntryDetails({ entry }: { entry: EntryOut }) {
         })
         .filter((comment): comment is string => Boolean(comment))
     : []
-  const sections = [
-    { label: 'Выжимка', value: entry.summary },
-    { label: 'Содержимое', value: entry.content },
-    { label: 'Описание', value: entry.description },
-    { label: 'Заметка', value: entry.note },
-    { label: 'Обзор фильма', value: entry.overview },
-    { label: 'Транскрипт', value: transcript },
-  ].filter((section): section is { label: string; value: string } => Boolean(section.value?.trim()))
+  // Video cards get the clean section set (no duplicated transcript, no
+  // raw URL line, no «Описание» repeating the title); other kinds keep
+  // their historical sections. See entryDetailSections in lib/base.
+  const sections = entryDetailSections(entry)
+  const urlButton = entry.url ? (
+    <a href={entry.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-2 rounded-xl border border-[#34D399]/35 bg-[#34D399]/10 px-3.5 py-2.5 text-xs font-semibold text-[#34D399] hover:bg-[#34D399]/18">
+      <ExternalLink className="h-4 w-4" />
+      {entry.kind === 'video' ? 'Открыть оригинал' : 'Открыть ссылку'}
+    </a>
+  ) : null
 
   return (
     <div className="space-y-4">
@@ -317,15 +329,12 @@ function EntryDetails({ entry }: { entry: EntryOut }) {
         </div>
       )}
 
-      {entry.url && (
-        <a href={entry.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-2 rounded-xl border border-[#34D399]/35 bg-[#34D399]/10 px-3.5 py-2.5 text-xs font-semibold text-[#34D399] hover:bg-[#34D399]/18">
-          <ExternalLink className="h-4 w-4" />
-          {entry.kind === 'video' ? 'Открыть оригинал' : 'Открыть ссылку'}
-        </a>
-      )}
+      {entry.kind !== 'video' && urlButton}
       <p className="num text-[11px] text-[#9CA3AF]">
         Сохранено: {formatDateShortRu(entry.created_at)}, {formatTimeRu(entry.created_at)}
       </p>
+      {/* For video the original link is the very last element, after tags. */}
+      {entry.kind === 'video' && urlButton}
     </div>
   )
 }

@@ -104,7 +104,7 @@ export function BottomSheet({
               <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-[#3A4354]" aria-hidden="true" />
               <header className="flex items-start justify-between gap-3 px-5 pb-3 pt-4">
                 <div className="min-w-0">
-                  <h2 id={titleId} className="text-lg font-bold tracking-tight text-[#F3F4F6]">
+                  <h2 id={titleId} className="break-words text-lg font-bold tracking-tight text-[#F3F4F6]">
                     {title}
                   </h2>
                   {description && (
