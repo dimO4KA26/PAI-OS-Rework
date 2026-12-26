@@ -238,6 +238,8 @@ service-account*.json
 *.jks
 *.keystore
 *.token
+# YouTube cookies for yt-dlp: server-side only, never commit.
+cookies.txt
 id_rsa*
 id_ed25519*
 id_ecdsa*

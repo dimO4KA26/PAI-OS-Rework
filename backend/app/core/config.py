@@ -75,6 +75,12 @@ class Settings(BaseSettings):
     scheduler_tick_seconds: int = Field(default=60, ge=60, le=60)
     video_concurrency: int = Field(default=1, ge=1, le=1)
     video_frame_scan_enabled: bool = False
+    # Comments are best-effort only: disabled by default so a video card
+    # never pays for an extra yt-dlp request (or its memory) on the 1 GB VM.
+    video_comments_enabled: bool = False
+    # Optional Netscape cookies.txt for YouTube on the server. The path is
+    # a server-side secret location: never logged, never stored in metadata.
+    ytdlp_cookies_file: str = Field(default="", repr=False)
     video_temp_dir: str = "./data/tmp/video"
     video_fallback_api_key: str | None = Field(default=None, repr=False)
     video_fallback_api_url: str | None = None
@@ -115,7 +121,14 @@ def get_secret_values(settings: Settings | None = None) -> tuple[str, ...]:
             value = getattr(settings, name)
             if isinstance(value, str) and value:
                 values.add(value)
+    # The yt-dlp cookies file path must never reach logs either: treat the
+    # configured location itself as a secret value for masking purposes.
+    cookies_file = getattr(settings, "ytdlp_cookies_file", "")
+    if isinstance(cookies_file, str) and cookies_file:
+        values.add(cookies_file)
     for name, value in os.environ.items():
-        if name.upper().endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")) and value:
+        upper = name.upper()
+        if value and (upper.endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
+                      or upper == "YTDLP_COOKIES_FILE"):
             values.add(value)
     return tuple(sorted(values, key=lambda value: (-len(value), value)))

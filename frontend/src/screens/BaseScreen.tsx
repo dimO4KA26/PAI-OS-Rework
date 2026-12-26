@@ -24,9 +24,11 @@ import { triggerHaptic } from '../api/telegram'
 import {
   BASE_TABS,
   entryCardPreviewText,
+  entryDetailComments,
   entryDetailSections,
   entryKindLabel,
   entryStatusLabel,
+  failedVideoMessage,
   filterBaseEntries,
   formatEntryPrice,
 } from '../lib/base'
@@ -269,16 +271,9 @@ function EntryCard({ entry, onOpen }: { entry: EntryOut; onOpen: () => void }) {
 function EntryDetails({ entry }: { entry: EntryOut }) {
   const image = entry.poster_url || entry.image_url
   const status = entryStatusLabel(entry.status)
-  const comments = Array.isArray(entry.metadata.comments)
-    ? entry.metadata.comments
-        .map((comment) => {
-          if (typeof comment === 'string') return comment
-          if (!comment || typeof comment !== 'object') return null
-          const text = (comment as Record<string, unknown>).text
-          return typeof text === 'string' ? text : null
-        })
-        .filter((comment): comment is string => Boolean(comment))
-    : []
+  // Video cards never show a comments block (even comments stored on
+  // cards saved earlier); other kinds keep theirs. See lib/base.
+  const comments = entryDetailComments(entry)
   // Video cards get the clean section set (no duplicated transcript, no
   // raw URL line, no «Описание» repeating the title); other kinds keep
   // their historical sections. See entryDetailSections in lib/base.
@@ -311,7 +306,9 @@ function EntryDetails({ entry }: { entry: EntryOut }) {
           ))}
         </div>
       ) : (
-        <p className="text-sm text-[#9CA3AF]">Дополнительного текста для этой записи нет.</p>
+        <p className="text-sm text-[#9CA3AF]">
+          {failedVideoMessage(entry) ?? 'Дополнительного текста для этой записи нет.'}
+        </p>
       )}
 
       {comments.length > 0 && (

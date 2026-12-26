@@ -442,6 +442,8 @@ class VideoCaptureProcessor:
             temp_dir=self.temp_dir,
             http_client=self.http_client,
             frame_scan_enabled=bool(getattr(self.settings, "video_frame_scan_enabled", False)),
+            comments_enabled=bool(getattr(self.settings, "video_comments_enabled", False)),
+            ytdlp_cookies_file=str(getattr(self.settings, "ytdlp_cookies_file", "") or ""),
         )
 
     async def _save_entry(

@@ -214,6 +214,61 @@ export function entryCardPreviewText(entry: EntryOut): string {
   return 'Откройте, чтобы посмотреть детали'
 }
 
+/**
+ * Comments shown in the entry details sheet. Video comments are hidden
+ * entirely (including on cards saved before comments were disabled), so
+ * old Reels/TikTok/Shorts cards keep showing only the clean sections;
+ * every other kind keeps its comments exactly as stored.
+ */
+export function entryDetailComments(entry: EntryOut): string[] {
+  if (entry.kind === 'video') return []
+  if (!Array.isArray(entry.metadata.comments)) return []
+  return entry.metadata.comments
+    .map((comment) => {
+      if (typeof comment === 'string') return comment
+      if (!comment || typeof comment !== 'object') return null
+      const text = (comment as Record<string, unknown>).text
+      return typeof text === 'string' ? text : null
+    })
+    .filter((comment): comment is string => Boolean(comment))
+}
+
+function metadataString(entry: EntryOut, key: string): string {
+  const value = entry.metadata[key]
+  return typeof value === 'string' ? value : ''
+}
+
+function metadataErrorText(entry: EntryOut): string {
+  const direct = metadataString(entry, 'enrichment_error')
+  if (direct) return direct
+  // Fallback shape: enrichment_errors: { metadata: { message: '…' } }.
+  const errors = entry.metadata.enrichment_errors
+  if (!errors || typeof errors !== 'object' || Array.isArray(errors)) return ''
+  const step = (errors as Record<string, unknown>).metadata
+  if (typeof step === 'string') return step
+  if (step && typeof step === 'object' && !Array.isArray(step)) {
+    const message = (step as Record<string, unknown>).message
+    return typeof message === 'string' ? message : ''
+  }
+  return ''
+}
+
+/**
+ * Short Russian reason for a failed video card with no other text to show
+ * (e.g. a YouTube Shorts card blocked by the "not a bot" check). Returns
+ * null for non-video entries and for cards that did not fail, so callers
+ * keep their usual empty text there.
+ */
+export function failedVideoMessage(entry: EntryOut): string | null {
+  if (entry.kind !== 'video') return null
+  if (metadataString(entry, 'enrichment_status') !== 'failed') return null
+  const error = metadataErrorText(entry).toLowerCase()
+  if (error.includes('not a bot') || error.includes('sign in')) {
+    return 'YouTube запросил проверку «не бот» на сервере. Можно открыть оригинал или подключить cookies в настройках сервера.'
+  }
+  return 'Не удалось загрузить видео с платформы. Попробуй открыть оригинал.'
+}
+
 export function formatEntryPrice(entry: EntryOut): string {
   if (entry.price === null || !Number.isFinite(entry.price)) return 'Цена не указана'
   const price = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })

@@ -177,7 +177,10 @@ async def test_video_metadata_transcript_summary_and_cleanup(database, capture_p
     router = FakeRouter()
     downloader = FakeDownloader(comments=[{"author": "a", "text": "круто", "like_count": 3}])
     processor = VideoCaptureProcessor(
-        router, settings=Settings(), temp_dir=video_root, downloader=downloader
+        router,
+        settings=Settings(video_comments_enabled=True),
+        temp_dir=video_root,
+        downloader=downloader,
     )
     result = await process(database, capture_id, processor)
     assert result["enrichment_status"] == "done"
@@ -236,7 +239,10 @@ async def test_comments_failure_degrades_without_losing_card(database, capture_p
     capture_id = await create_capture(database, {"url": VIDEO_URL})
     downloader = FakeDownloader(comments_error=RuntimeError("comments disabled by YouTube"))
     processor = VideoCaptureProcessor(
-        FakeRouter(), settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
+        FakeRouter(),
+        settings=Settings(video_comments_enabled=True),
+        temp_dir=capture_paths[0],
+        downloader=downloader,
     )
     result = await process(database, capture_id, processor)
     assert result["comments_status"] == "unavailable"
@@ -289,13 +295,24 @@ async def test_frame_scan_uses_video_only_when_flag_is_on(database, capture_path
 async def test_yt_dlp_failure_keeps_original_url_and_error(database, capture_paths):
     capture_id = await create_capture(database, {"url": VIDEO_URL, "title": "Мой клип"})
     downloader = FakeDownloader(metadata_error=RuntimeError("yt-dlp is not installed"))
-    result = await process(
-        database,
-        capture_id,
-        VideoCaptureProcessor(
-            FakeRouter(), settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
-        ),
+    # oEmbed fallback gets a mock 404 so the test never touches the network.
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(404, json={}))
     )
+    try:
+        result = await process(
+            database,
+            capture_id,
+            VideoCaptureProcessor(
+                FakeRouter(),
+                settings=Settings(),
+                temp_dir=capture_paths[0],
+                downloader=downloader,
+                http_client=http,
+            ),
+        )
+    finally:
+        await http.aclose()
     assert result["enrichment_status"] == "failed"
     entry = await entry_for(database, capture_id)
     assert entry.url == VIDEO_URL
@@ -1263,6 +1280,11 @@ def test_generic_video_title_and_truncation_helpers():
         "tiktok video",
         "#7723288837308370215",
         "Видео",
+        "Video by dimbogdano",
+        "Reel by @some.user",
+        "Post by some-user_1",
+        "Clip by @x.y_z-1",
+        "video by USER",
     ):
         assert _is_generic_video_title(title) is True, title
 
@@ -1270,6 +1292,8 @@ def test_generic_video_title_and_truncation_helpers():
         "Настоящий заголовок видео о пасте",
         "TikTok video: как приготовить пасту дома",
         "Instagram reel про утреннюю зарядку за пять минут",
+        "Video by the river at sunset",
+        "Clip by popular demand: как собрать полку",
     ):
         assert _is_generic_video_title(title) is False, title
 
@@ -1443,3 +1467,156 @@ async def test_video_content_has_no_duplicate_url_and_keeps_user_note(database, 
     assert VIDEO_URL not in (note_entry.content or "")
     assert note_entry.content == "Мой комментарий к видео\n\nspoken words"
     assert note_entry.metadata_json["transcript"] == "spoken words"
+
+
+# ---------------------------------------------------------------------------
+# Instagram "Video by <user>" service titles, disabled comments,
+# yt-dlp cookies file and the YouTube oEmbed fallback.
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_instagram_service_title_is_replaced_by_short_description(
+    database, capture_paths
+):
+    for service_title in ("Video by dimbogdano", "Reel by @some.user"):
+        capture_id = await create_capture(
+            database, {"url": "https://www.instagram.com/reel/Cabc123/"}
+        )
+        info = {
+            "title": service_title,
+            "description": "Авторское описание",
+            "duration": 30,
+            "uploader": "dimbogdano",
+        }
+        router = FakeRouter(
+            summary={
+                "description": "Короткое описание про утреннюю зарядку.",
+                "summary": ["Сделать зарядку утром."],
+                "tags": ["зарядка"],
+            }
+        )
+        await process(
+            database,
+            capture_id,
+            VideoCaptureProcessor(
+                router,
+                settings=Settings(),
+                temp_dir=capture_paths[0],
+                downloader=FakeDownloader(info=info),
+            ),
+        )
+        entry = await entry_for(database, capture_id)
+        assert entry.title == "Короткое описание про утреннюю зарядку.", service_title
+
+
+@pytest.mark.asyncio
+async def test_comments_disabled_by_default_never_calls_downloader(database, capture_paths):
+    assert Settings().video_comments_enabled is False
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    router = FakeRouter()
+    downloader = FakeDownloader(comments=[{"author": "a", "text": "круто", "like_count": 3}])
+    result = await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router, settings=Settings(), temp_dir=capture_paths[0], downloader=downloader
+        ),
+    )
+    assert "comments" not in downloader.calls
+    assert result["comments_status"] == "disabled"
+    entry = await entry_for(database, capture_id)
+    assert entry.metadata_json["comments"] == []
+    assert entry.metadata_json["comments_status"] == "disabled"
+    # Disabled comments are not mixed into the summary prompt either.
+    prompt = next(call[1] for call in router.calls if call[0] == "text")
+    assert "круто" not in prompt
+
+
+def test_ytdlp_cookies_file_only_passed_when_file_exists(tmp_path):
+    from app.core.config import Settings as _Settings
+    from app.services.video import YtDlpDownloader
+
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\nsecret-cookie-content\n", encoding="utf-8")
+
+    options = YtDlpDownloader(cookies_file=str(cookies))._opts(skip_download=True)
+    assert options["cookiefile"] == str(cookies)
+    assert "secret-cookie-content" not in str(options)
+
+    missing = YtDlpDownloader(cookies_file=str(tmp_path / "missing.txt"))._opts(
+        skip_download=True
+    )
+    assert "cookiefile" not in missing
+    assert "cookiefile" not in YtDlpDownloader()._opts(skip_download=True)
+    assert "cookiefile" not in YtDlpDownloader(cookies_file="")._opts(skip_download=True)
+
+    # The configured path itself is masked in logs.
+    from app.core.config import get_secret_values as _values
+    from app.core.logging import mask_secrets
+
+    settings = _Settings(ytdlp_cookies_file=str(cookies))
+    assert str(cookies) in _values(settings)
+    assert str(cookies) not in mask_secrets(f"failed reading {cookies}", _values(settings))
+
+
+@pytest.mark.asyncio
+async def test_youtube_oembed_fallback_supplies_title_and_author_on_bot_wall(
+    database, capture_paths, tmp_path, caplog
+):
+    import logging
+
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("secret-cookie-content\n", encoding="utf-8")
+    shorts_url = "https://www.youtube.com/shorts/abc123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "www.youtube.com"
+        assert request.url.path == "/oembed"
+        assert request.url.params["format"] == "json"
+        assert request.url.params["url"] == shorts_url
+        return httpx.Response(
+            200,
+            json={
+                "title": "Настоящий заголовок Shorts",
+                "author_name": "Канал автора",
+                "type": "video",
+            },
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    capture_id = await create_capture(database, {"url": shorts_url})
+    downloader = FakeDownloader(
+        metadata_error=RuntimeError(
+            f"Sign in to confirm you're not a bot (cookiefile {cookies})"
+        )
+    )
+    caplog.set_level(logging.WARNING, logger="app.services.video")
+    try:
+        result = await process(
+            database,
+            capture_id,
+            VideoCaptureProcessor(
+                FakeRouter(),
+                settings=Settings(ytdlp_cookies_file=str(cookies)),
+                temp_dir=capture_paths[0],
+                downloader=downloader,
+                http_client=http,
+            ),
+        )
+    finally:
+        await http.aclose()
+    assert result["enrichment_status"] == "failed"
+    entry = await entry_for(database, capture_id)
+    assert entry.title == "Настоящий заголовок Shorts"
+    metadata = entry.metadata_json
+    assert metadata["enrichment_status"] == "failed"
+    assert metadata["author_name"] == "Канал автора"
+    assert metadata["uploader"] == "Канал автора"
+    assert metadata["comments"] == []
+    assert metadata["comments_status"] == "disabled"
+    assert "not a bot" in metadata["enrichment_error"]
+    # The cookies path/content never reach metadata, errors or logs.
+    stored = json.dumps(metadata, ensure_ascii=False)
+    assert str(cookies) not in stored
+    assert "secret-cookie-content" not in stored
+    assert str(cookies) not in caplog.text
+    assert list(capture_paths[0].iterdir()) == []

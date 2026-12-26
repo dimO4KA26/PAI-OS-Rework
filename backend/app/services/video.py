@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -70,6 +70,10 @@ AUDIO_MIME = {
     ".flac": "audio/flac",
 }
 DEFAULT_AUDIO_MIME = "audio/mpeg"
+# YouTube oEmbed fallback (used only when yt-dlp metadata fails, e.g. the
+# "Sign in to confirm you're not a bot" wall on Shorts): title/author only.
+YOUTUBE_OEMBED_URL = "https://www.youtube.com/oembed"
+YOUTUBE_OEMBED_TIMEOUT_SECONDS = 10
 # A real speech clip is tens of KiB even at 128 kbps; anything below this is
 # an empty/partial container (yt-dlp aborted, site returned a stub).
 MIN_AUDIO_BYTES = 4 * 1024
@@ -499,10 +503,20 @@ def is_slideshow(info: dict) -> bool:
     return bool(_image_urls(info))
 
 
-def _error(errors: dict, step: str, exc: BaseException) -> None:
+def _scrub_cookie_path(message: str, cookies_file: object = "") -> str:
+    """Remove the yt-dlp cookies file path from any stored/logged message."""
+    path = str(cookies_file or "").strip()
+    if path:
+        message = message.replace(path, "[cookies file]")
+    return message
+
+
+def _error(
+    errors: dict, step: str, exc: BaseException, *, cookies_file: object = ""
+) -> None:
     errors[step] = {
         "type": type(exc).__name__,
-        "message": mask_secrets(str(exc))[:500],
+        "message": _scrub_cookie_path(mask_secrets(str(exc)), cookies_file)[:500],
     }
     logger.warning("Video enrichment step failed: %s (%s)", step, type(exc).__name__)
 
@@ -531,8 +545,31 @@ def _size_limit_hook(limit_bytes: int):
 class YtDlpDownloader:
     """Blocking yt-dlp adapter. Only call it through ``asyncio.to_thread``."""
 
-    def __init__(self, *, ffmpeg_location: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ffmpeg_location: str | None = None,
+        cookies_file: str | Path | None = None,
+        ytdlp_cookies_file: str | Path | None = None,
+    ) -> None:
         self.ffmpeg_location = ffmpeg_location
+        # Server-side Netscape cookies.txt for YouTube (bot-check wall).
+        # Only its existence is ever checked here; the path/content are
+        # never logged and never written into metadata or errors.
+        # ``ytdlp_cookies_file`` is accepted as an alias for ``cookies_file``.
+        resolved = str(cookies_file or ytdlp_cookies_file or "")
+        self.cookies_file = resolved
+        self.ytdlp_cookies_file = resolved
+
+    def _cookies_path(self) -> str:
+        """Configured cookiefile path, or "" when unset/missing/unusable."""
+        path = (self.cookies_file or getattr(self, "ytdlp_cookies_file", "")).strip()
+        if not path:
+            return ""
+        try:
+            return path if Path(path).is_file() else ""
+        except (OSError, ValueError):
+            return ""
 
     def _opts(self, **extra: object) -> dict:
         options: dict = {
@@ -547,7 +584,15 @@ class YtDlpDownloader:
         }
         if self.ffmpeg_location:
             options["ffmpeg_location"] = self.ffmpeg_location
+        cookies = self._cookies_path()
+        if cookies:
+            options["cookiefile"] = cookies
         options.update(extra)
+        # A caller must never override the scrubbed cookiefile choice.
+        if cookies:
+            options["cookiefile"] = cookies
+        else:
+            options.pop("cookiefile", None)
         return options
 
     def _load(self):
@@ -801,6 +846,15 @@ _GENERIC_VIDEO_TITLE_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(r"(?:video|post|reel|short|clip)\s*#\s*\d[\d_\-]*\s*\.?", re.IGNORECASE),
+    # Instagram service titles such as "Video by dimbogdano" / "Reel by
+    # @some.user": the whole title is just "<kind> by <username>", so it
+    # carries no real headline. A username is one token (@, dots,
+    # underscores and hyphens allowed); real titles with ordinary words
+    # after the username ("Video by the river at sunset") never fullmatch.
+    re.compile(
+        r"(?:video|reel|post|clip)\s+by\s+@?[A-Za-z0-9][A-Za-z0-9._\-]*",
+        re.IGNORECASE,
+    ),
     re.compile(r"#\d[\d_\-]*"),
     # The pipeline's own placeholder when yt-dlp returns no title at all.
     re.compile(r"(?:видео|video|ролик)", re.IGNORECASE),
@@ -904,14 +958,45 @@ class VideoPipeline:
         temp_dir: str | Path | None = None,
         http_client: httpx.AsyncClient | None = None,
         frame_scan_enabled: bool = False,
+        comments_enabled: bool | None = None,
+        video_comments_enabled: bool | None = None,
+        ytdlp_cookies_file: str | Path | None = None,
+        cookies_file: str | Path | None = None,
         max_slide_bytes: int = MAX_SLIDE_BYTES,
     ) -> None:
         self.router = router
-        self.downloader = downloader or YtDlpDownloader()
+        # ``video_comments_enabled`` is an alias for ``comments_enabled``;
+        # both default to off (see VIDEO_COMMENTS_ENABLED=false).
+        if video_comments_enabled is not None:
+            resolved_comments = video_comments_enabled
+        elif comments_enabled is not None:
+            resolved_comments = comments_enabled
+        else:
+            resolved_comments = False
+        self.comments_enabled = bool(resolved_comments)
+        self.video_comments_enabled = self.comments_enabled
+        self.ytdlp_cookies_file = str(ytdlp_cookies_file or cookies_file or "")
+        self.cookies_file = self.ytdlp_cookies_file
+        self.downloader = downloader or YtDlpDownloader(
+            cookies_file=self.ytdlp_cookies_file or None
+        )
         self.temp_dir = Path(temp_dir) if temp_dir else None
         self.http_client = http_client
         self.frame_scan_enabled = frame_scan_enabled
         self.max_slide_bytes = max_slide_bytes
+
+    def _cookie_path_for_scrub(self) -> str:
+        """Cookies path to scrub from errors (explicit, else downloader's)."""
+        if self.ytdlp_cookies_file:
+            return self.ytdlp_cookies_file
+        for attr in ("cookies_file", "ytdlp_cookies_file"):
+            value = str(getattr(self.downloader, attr, "") or "")
+            if value:
+                return value
+        return ""
+
+    def _record_error(self, errors: dict, step: str, exc: BaseException) -> None:
+        _error(errors, step, exc, cookies_file=self._cookie_path_for_scrub())
 
     async def _workdir(self) -> Path:
         root = self.temp_dir or video_temp_root()
@@ -1035,7 +1120,7 @@ class VideoPipeline:
         try:
             audio_path = await asyncio.to_thread(self.downloader.download_audio, url, workdir)
         except Exception as exc:
-            _error(errors, "audio_download", exc)
+            self._record_error(errors, "audio_download", exc)
             details["status"] = "download_failed"
             return None
         if audio_path is None:
@@ -1107,7 +1192,7 @@ class VideoPipeline:
         try:
             video = await asyncio.to_thread(self.downloader.download_video, url, workdir)
         except Exception as exc:
-            _error(errors, "audio_recovery", exc)
+            self._record_error(errors, "audio_recovery", exc)
             return None
         if video is None:
             logger.warning("Audio recovery skipped: no video file to extract from")
@@ -1136,7 +1221,7 @@ class VideoPipeline:
                 audio_language=language,
             )
         except (AIConfigurationError, AIProviderError) as exc:
-            _error(errors, step, exc)
+            self._record_error(errors, step, exc)
             return "", {}
         text = response.text.strip()
         info = {
@@ -1229,7 +1314,7 @@ class VideoPipeline:
                     url, max_bytes=self.max_slide_bytes, client=client
                 )
             except (VideoEnrichmentError, SSRFError, httpx.HTTPError) as exc:
-                _error(errors, step, exc)
+                self._record_error(errors, step, exc)
                 continue
             mime = IMAGE_MIME.get(Path(urlsplit(url).path).suffix.lower(), "image/jpeg")
             try:
@@ -1237,7 +1322,7 @@ class VideoPipeline:
                     SLIDE_PROMPT, [ImageInput(data=data, mime_type=mime)]
                 )
             except (AIConfigurationError, AIProviderError) as exc:
-                _error(errors, step, exc)
+                self._record_error(errors, step, exc)
                 continue
             text = response.text.strip()
             if text:
@@ -1245,10 +1330,14 @@ class VideoPipeline:
         return texts
 
     async def _comments(self, url: str, errors: dict) -> tuple[list[dict], str]:
+        if not self.comments_enabled:
+            # Disabled: never call the downloader at all (saves a yt-dlp
+            # request and memory on the small prod VM).
+            return [], "disabled"
         try:
             comments = await asyncio.to_thread(self.downloader.comments, url, MAX_COMMENTS)
         except Exception as exc:  # comments are best-effort: never fail the pipeline
-            _error(errors, "comments", exc)
+            self._record_error(errors, "comments", exc)
             return [], "unavailable"
         return comments, "ok" if comments else "empty"
 
@@ -1262,7 +1351,7 @@ class VideoPipeline:
                 return "unavailable"
             frames = await asyncio.to_thread(_extract_frames, Path(video), workdir)
         except Exception as exc:
-            _error(errors, "frame_scan", exc)
+            self._record_error(errors, "frame_scan", exc)
             return "failed"
         texts: list[str] = []
         if self.router is not None:
@@ -1273,12 +1362,52 @@ class VideoPipeline:
                         SLIDE_PROMPT, [ImageInput(data=data, mime_type="image/jpeg")]
                     )
                 except (AIConfigurationError, AIProviderError, OSError) as exc:
-                    _error(errors, f"frame_{index + 1}", exc)
+                    self._record_error(errors, f"frame_{index + 1}", exc)
                     continue
                 if response.text.strip():
                     texts.append(response.text.strip())
         metadata["frame_texts"] = texts
         return "done"
+
+    async def _youtube_oembed(self, url: str, client: httpx.AsyncClient) -> dict:
+        """Best-effort YouTube oEmbed title/author when yt-dlp metadata fails.
+
+        Only for YouTube URLs. The oEmbed URL itself goes through the same
+        SSRF validation as any external URL and is fetched with a short
+        timeout; any failure simply yields ``{}`` so the original metadata
+        error stays the recorded reason. The request URL (which embeds the
+        original video URL) is never logged.
+        """
+        if platform_for(url) != "youtube":
+            return {}
+        oembed_url = f"{YOUTUBE_OEMBED_URL}?{urlencode({'url': url, 'format': 'json'})}"
+        try:
+            safe_url = await async_validate_external_url(oembed_url)
+            response = await client.get(
+                safe_url, timeout=YOUTUBE_OEMBED_TIMEOUT_SECONDS
+            )
+        except (SSRFError, httpx.HTTPError, ValueError):
+            logger.warning("YouTube oEmbed fallback request failed")
+            return {}
+        if response.status_code != 200:
+            return {}
+        try:
+            payload = response.json()
+        except ValueError:
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        result: dict = {}
+        title = _text(payload.get("title"))[:512]
+        author = _text(payload.get("author_name"))[:200]
+        thumbnail = _text(payload.get("thumbnail_url"))[:2000]
+        if title:
+            result["title"] = title
+        if author:
+            result["author_name"] = author
+        if thumbnail:
+            result["thumbnail_url"] = thumbnail
+        return result
 
     async def _summarize(
         self,
@@ -1294,8 +1423,14 @@ class VideoPipeline:
     ) -> dict:
         if self.router is None:
             return {}
-        comments_text = " | ".join(
-            f"{item.get('text', '')}" for item in comments[:10] if isinstance(item, dict)
+        # When comments are disabled they are never mixed into the prompt,
+        # even if a caller handed some in.
+        comments_text = (
+            ""
+            if not self.comments_enabled
+            else " | ".join(
+                f"{item.get('text', '')}" for item in comments[:10] if isinstance(item, dict)
+            )
         )
         prompt = SUMMARY_PROMPT.format(
             title=title[:300],
@@ -1307,7 +1442,7 @@ class VideoPipeline:
         try:
             response = await self.router.text(prompt)
         except (AIConfigurationError, AIProviderError) as exc:
-            _error(errors, "summary", exc)
+            self._record_error(errors, "summary", exc)
             return {}
         steps["text"] = {"provider": response.provider, "model": response.model}
         data = _json_object(response.text)
@@ -1338,18 +1473,38 @@ class VideoPipeline:
             try:
                 info = await asyncio.to_thread(self.downloader.metadata, url)
             except Exception as exc:
-                _error(errors, "metadata", exc)
+                self._record_error(errors, "metadata", exc)
+                # YouTube bot-check wall ("Sign in to confirm you're not a
+                # bot"): yt-dlp cannot read the metadata, but oEmbed still
+                # gives the real title/author for the failed card.
+                oembed = await self._youtube_oembed(url, client)
+                hint = _strip_bare_url(title_hint, url)
+                if hint and not _is_generic_video_title(hint):
+                    failed_title = hint
+                else:
+                    failed_title = oembed.get("title") or hint or "Видео"
+                comments_status = "disabled" if not self.comments_enabled else "skipped"
+                failed_metadata: dict = {
+                    "original_url": url,
+                    "platform": platform_for(url),
+                    "enrichment_status": "failed",
+                    "enrichment_error": errors["metadata"]["message"],
+                    "comments": [],
+                    "comments_status": comments_status,
+                }
+                if oembed.get("author_name"):
+                    failed_metadata["author_name"] = oembed["author_name"]
+                    failed_metadata["uploader"] = oembed["author_name"]
+                if oembed.get("thumbnail_url"):
+                    failed_metadata["thumbnail_url"] = oembed["thumbnail_url"]
                 return VideoEnrichment(
-                    title=_strip_bare_url(title_hint, url) or "Видео",
+                    title=failed_title,
                     description=_strip_bare_url(text_hint, url),
+                    comments=[],
+                    comments_status=comments_status,
                     status="failed",
                     errors=errors,
-                    metadata={
-                        "original_url": url,
-                        "platform": platform_for(url),
-                        "enrichment_status": "failed",
-                        "enrichment_error": errors["metadata"]["message"],
-                    },
+                    metadata=failed_metadata,
                 )
             info = info if isinstance(info, dict) else {}
             title = _text(info.get("title")) or title_hint or "Видео"
