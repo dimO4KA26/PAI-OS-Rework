@@ -5,6 +5,7 @@ through ``AIRouter.vision``. Every blocking call is wrapped in ``asyncio.to_thre
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -76,6 +77,16 @@ MIN_AUDIO_BYTES = 4 * 1024
 # intelligible instead of the old aggressive 64 kbps compression.
 AUDIO_POSTPROCESSOR_ARGS = ("-ar", "16000", "-ac", "1")
 NOTHING_RECOGNIZED_TEXT = "Речь и текст на видео не распознаны"
+
+# Muxed MP4 selectors (video and audio in one file) so ffmpeg can take the
+# speech track that actually belongs to the picture. TikTok also exposes a
+# separate ``format_id=audio`` stream whose duration can be unrelated to
+# the clip (99s video vs 599s audio observed in prod), so TikTok audio must
+# never be fetched as blind ``bestaudio``. The fallback chain stays the
+# cheap ``worst`` muxed stream; the generic video download remains
+# ``worst``-first because the optional frame scan only needs tiny frames.
+VIDEO_FORMAT = "worst[ext=mp4][vcodec!=none][acodec!=none]/worst[ext=mp4]/worst/best"
+TIKTOK_AUDIO_FORMAT = "best[ext=mp4][vcodec!=none][acodec!=none]/worst[ext=mp4]/worst/best"
 
 # Whisper loop/hallucination heuristics (see ``is_whisper_hallucination``).
 HALLUCINATION_MIN_WORDS = 6
@@ -251,6 +262,146 @@ def _audio_stats(path: Path) -> tuple[int, float | None, bool | None]:
         size = 0
     duration, has_audio = _probe_audio(path)
     return size, duration, has_audio
+
+
+def _probe_audio_format(path: Path) -> tuple[int | None, int | None]:
+    """``(sample_rate, channels)`` of the first audio stream, or unknowns.
+
+    Separate from :func:`_probe_audio` (whose two-tuple shape is part of the
+    existing pipeline contract): ``(None, None)`` means ffprobe is missing or
+    could not read the file, never a claim about the real stream.
+    """
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=sample_rate,channels",
+                "-of",
+                "json",
+                str(path),
+            ],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, None
+    if completed.returncode != 0:
+        return None, None
+    try:
+        payload = json.loads(completed.stdout or b"{}")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    streams = [item for item in payload.get("streams") or [] if isinstance(item, dict)]
+    if not streams:
+        return None, None
+    stream = streams[0]
+
+    def _int_or_none(value: object) -> int | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            number = int(str(value))  # ffprobe reports these as JSON strings.
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    return _int_or_none(stream.get("sample_rate")), _int_or_none(stream.get("channels"))
+
+
+def _is_duration_mismatch(audio_duration: float | None, expected_duration: float | None) -> bool:
+    """True when a downloaded track cannot belong to the expected clip.
+
+    Deliberately one-sided thresholds (``audio > expected * 1.25 + 5`` or
+    ``audio < expected * 0.5 - 5``): small container/edit differences stay
+    untouched, while the prod TikTok case (599s audio for a 99s clip) is
+    caught immediately. Unknown durations never trigger a mismatch.
+    """
+    if audio_duration is None or expected_duration is None:
+        return False
+    return (
+        audio_duration > expected_duration * 1.25 + 5
+        or audio_duration < expected_duration * 0.5 - 5
+    )
+
+
+def _normalize_audio(path: Path, workdir: Path) -> Path:
+    """Return a 16 kHz mono MP3 for Whisper, converting with ffmpeg if needed.
+
+    ``FFmpegExtractAudio`` postprocessor args are skipped by yt-dlp when the
+    downloaded file already is an ``.mp3``, so the 16 kHz/mono guarantee
+    cannot rely on it alone: an already-mp3 file at the wrong sample rate
+    or channel count is converted here explicitly. When ffprobe proves the
+    file already is 16000 Hz / 1 channel it is kept as-is (no wasted CPU on
+    the small prod VM); when the probe is unknown the conversion is still
+    attempted. The output always stays inside ``workdir`` and must fit
+    ``MAX_AUDIO_BYTES``; on any ffmpeg failure the original file is kept so
+    a broken probe/ffmpeg can never discard a good download.
+    """
+    source = Path(path)
+    try:
+        if source.stat().st_size == 0:
+            return source
+    except OSError:
+        return source
+    try:
+        sample_rate, channels = _probe_audio_format(source)
+    except Exception:
+        sample_rate, channels = None, None
+    if sample_rate == 16000 and channels == 1:
+        return source
+    target = Path(workdir) / "normalized.mp3"
+    try:
+        if source.resolve() == target.resolve():
+            target = Path(workdir) / "normalized-16k.mp3"
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-vn",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-b:a",
+                "128k",
+                str(target),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return source
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return source
+    if size == 0 or size > MAX_AUDIO_BYTES:
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return source
+    return target
+
+
+# Descriptive alias: this is the Whisper-input normalization step.
+_normalize_audio_for_whisper = _normalize_audio
 
 
 def _extract_audio_ffmpeg(video_path: Path, workdir: Path) -> Path | None:
@@ -447,10 +598,14 @@ class YtDlpDownloader:
 
     def _download(self, url: str, workdir: Path, *, kind: str) -> Path | None:
         validate_external_url(url)
-        ensure_supported_video_platform(url)
+        platform = ensure_supported_video_platform(url)
         yt_dlp = self._load()
         template = str(Path(workdir) / f"{kind}.%(ext)s")
-        limit = MAX_AUDIO_BYTES if kind == "audio" else MAX_VIDEO_BYTES
+        # TikTok audio comes from a muxed video file, so the temporary
+        # download is capped by the video limit; the extracted MP3 itself
+        # is still bounded by MAX_AUDIO_BYTES downstream.
+        is_tiktok_audio = kind == "audio" and platform == "tiktok"
+        limit = MAX_VIDEO_BYTES if kind != "audio" or is_tiktok_audio else MAX_AUDIO_BYTES
         options = self._opts(
             outtmpl=template,
             noplaylist=True,
@@ -458,7 +613,10 @@ class YtDlpDownloader:
             progress_hooks=[_size_limit_hook(limit)],
         )
         if kind == "audio":
-            options["format"] = "bestaudio/best"
+            # TikTok: never the separate ``format_id=audio`` bestaudio
+            # stream (its duration may not match the clip at all) — take a
+            # muxed MP4 and let the postprocessor extract its audio track.
+            options["format"] = TIKTOK_AUDIO_FORMAT if is_tiktok_audio else "bestaudio/best"
             options["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
@@ -468,9 +626,11 @@ class YtDlpDownloader:
                 }
             ]
             # 16 kHz mono — the native Whisper input; no extra compression.
+            # (Pipeline still re-checks/normalizes after the download,
+            # because yt-dlp skips this when the file already is .mp3.)
             options["postprocessor_args"] = list(AUDIO_POSTPROCESSOR_ARGS)
         else:
-            options["format"] = "worst[ext=mp4]/worst/best"
+            options["format"] = VIDEO_FORMAT
         with yt_dlp.YoutubeDL(options) as ydl:
             ydl.extract_info(url, download=True)
         files = sorted(
@@ -655,13 +815,111 @@ class VideoPipeline:
         await asyncio.to_thread(shutil.rmtree, safe, True)
 
     async def _prepare_audio(
-        self, url: str, workdir: Path, errors: dict, details: dict
+        self,
+        url: str,
+        workdir: Path,
+        errors: dict,
+        details: dict,
+        expected_duration: float | int | str | None = None,
     ) -> Path | None:
-        """Download the audio track and recover it from the video if it is broken.
+        """Download the audio track, normalize it and recover it if it is wrong.
 
         ``details`` is filled with safe diagnostics only (extension, MIME,
         size, duration, source) — never the URL, query string or tokens.
+        ``expected_duration`` is the clip duration from yt-dlp metadata: a
+        downloaded track whose duration strongly diverges from it almost
+        certainly belongs to another stream (the TikTok ``format_id=audio``
+        bug: a 99s clip with 599s of audio), so the speech is re-extracted
+        from a downloaded muxed video instead. Every accepted file is run
+        through :func:`_normalize_audio` so Whisper always receives
+        16 kHz mono, even when yt-dlp skipped its postprocessor because the
+        download already was an ``.mp3``.
         """
+        expected = _float_or_none(expected_duration)
+        if expected is not None:
+            details["video_duration_seconds"] = expected
+
+        async def _normalize(path: Path) -> Path:
+            try:
+                return Path(await asyncio.to_thread(_normalize_audio, path, workdir))
+            except Exception:
+                logger.warning("Audio normalization failed; keeping the downloaded file")
+                return Path(path)
+
+        async def _finish_recovered(candidate: Path) -> Path:
+            normalized = await _normalize(Path(candidate))
+            nsize, nduration, _has_audio = await asyncio.to_thread(_audio_stats, normalized)
+            details.update(
+                {
+                    "status": "recovered",
+                    "source": "ffmpeg-video",
+                    "extension": normalized.suffix.lower(),
+                    "mime_type": audio_mime_type(normalized),
+                    "bytes": nsize,
+                    "duration_seconds": nduration,
+                }
+            )
+            logger.info(
+                "Audio recovered from video: ext=%s mime=%s bytes=%d duration=%s",
+                details["extension"],
+                details["mime_type"],
+                nsize,
+                _duration_text(nduration),
+            )
+            return normalized
+
+        async def _finish_downloaded(downloaded: Path) -> Path:
+            normalized = await _normalize(Path(downloaded))
+            nsize, nduration, _has_audio = await asyncio.to_thread(_audio_stats, normalized)
+            details.update(
+                {
+                    "status": "ok",
+                    "source": "yt-dlp",
+                    "extension": normalized.suffix.lower(),
+                    "mime_type": audio_mime_type(normalized),
+                    "bytes": nsize,
+                    "duration_seconds": nduration,
+                }
+            )
+            logger.info(
+                "Audio downloaded: ext=%s mime=%s bytes=%d duration=%s",
+                details["extension"] or "unknown",
+                details["mime_type"],
+                nsize,
+                _duration_text(nduration),
+            )
+            return normalized
+
+        recovered: Path | None = None
+        recovery_attempted = False
+
+        async def _try_recover() -> Path | None:
+            # One recovery attempt per call at most: a failed TikTok muxed
+            # download must not be re-downloaded again by the fallbacks below.
+            nonlocal recovered, recovery_attempted
+            if not recovery_attempted:
+                recovery_attempted = True
+                recovered = await self._recover_audio(url, workdir, errors)
+            return recovered
+
+        # TikTok: never trust the separate bestaudio stream (see
+        # TIKTOK_AUDIO_FORMAT) — take a muxed video first and extract its
+        # own audio track with ffmpeg. Fall back to the plain audio
+        # download only when no usable recovered track exists.
+        if platform_for(url) == "tiktok":
+            candidate = await _try_recover()
+            if candidate is not None:
+                size, _candidate_duration, _candidate_has_audio = await asyncio.to_thread(
+                    _audio_stats, candidate
+                )
+                if size >= MIN_AUDIO_BYTES:
+                    details["reason"] = "tiktok_video_audio"
+                    details["recovery_reason"] = "tiktok_video_audio"
+                    return await _finish_recovered(candidate)
+            logger.warning(
+                "TikTok muxed-video audio unavailable; falling back to audio download"
+            )
+
         try:
             audio_path = await asyncio.to_thread(self.downloader.download_audio, url, workdir)
         except Exception as exc:
@@ -673,33 +931,50 @@ class VideoPipeline:
             return None
         path = Path(audio_path)
         size, duration, has_audio = await asyncio.to_thread(_audio_stats, path)
-        if size >= MIN_AUDIO_BYTES and has_audio is not False:
-            details.update(
-                {
-                    "status": "ok",
-                    "source": "yt-dlp",
-                    "extension": path.suffix.lower(),
-                    "mime_type": audio_mime_type(path),
-                    "bytes": size,
-                    "duration_seconds": duration,
-                }
-            )
-            logger.info(
-                "Audio downloaded: ext=%s mime=%s bytes=%d duration=%s",
-                details["extension"] or "unknown",
-                details["mime_type"],
-                size,
+        usable = size >= MIN_AUDIO_BYTES and has_audio is not False
+        mismatch = _is_duration_mismatch(duration, expected)
+        if usable and not mismatch:
+            return await _finish_downloaded(path)
+
+        if mismatch:
+            details["reason"] = "duration_mismatch"
+            details["recovery_reason"] = "duration_mismatch"
+            logger.warning(
+                "Audio duration mismatch (expected=%s, audio=%s, "
+                "reason=duration_mismatch): extracting audio from the video with ffmpeg",
+                _duration_text(expected),
                 _duration_text(duration),
             )
-            return path
-        logger.warning(
-            "Downloaded audio looks empty or unreadable (bytes=%d, audio_stream=%s): "
-            "extracting audio from the video with ffmpeg",
-            size,
-            has_audio,
-        )
-        recovered = await self._recover_audio(url, workdir, errors)
-        if recovered is None:
+            candidate = await _try_recover()
+            if candidate is not None and expected is not None and duration is not None:
+                rsize, rduration, _candidate_has_audio = await asyncio.to_thread(
+                    _audio_stats, candidate
+                )
+                closer = (
+                    rduration is not None
+                    and abs(rduration - expected) < abs(duration - expected)
+                )
+                if rsize >= MIN_AUDIO_BYTES and closer:
+                    return await _finish_recovered(candidate)
+                logger.warning(
+                    "Recovered audio does not match the video duration better "
+                    "than the downloaded audio"
+                )
+            if usable:
+                return await _finish_downloaded(path)
+
+        # Empty/unreadable download (or a mismatch whose original is itself
+        # unusable): recover from the video, reusing any earlier candidate
+        # instead of downloading the video a second time.
+        if not mismatch:
+            logger.warning(
+                "Downloaded audio looks empty or unreadable (bytes=%d, audio_stream=%s): "
+                "extracting audio from the video with ffmpeg",
+                size,
+                has_audio,
+            )
+        candidate = await _try_recover()
+        if candidate is None:
             details.update(
                 {
                     "status": "empty",
@@ -711,25 +986,10 @@ class VideoPipeline:
                 }
             )
             return None
-        size, duration, has_audio = await asyncio.to_thread(_audio_stats, recovered)
-        details.update(
-            {
-                "status": "recovered",
-                "source": "ffmpeg-video",
-                "extension": recovered.suffix.lower(),
-                "mime_type": audio_mime_type(recovered),
-                "bytes": size,
-                "duration_seconds": duration,
-            }
-        )
-        logger.info(
-            "Audio recovered from video: ext=%s mime=%s bytes=%d duration=%s",
-            details["extension"],
-            details["mime_type"],
-            size,
-            _duration_text(duration),
-        )
-        return recovered
+        if not mismatch:
+            details["reason"] = "empty_audio"
+            details["recovery_reason"] = "empty_audio"
+        return await _finish_recovered(candidate)
 
     async def _recover_audio(self, url: str, workdir: Path, errors: dict) -> Path | None:
         try:
@@ -991,7 +1251,9 @@ class VideoPipeline:
                 audio_details["status"] = "skipped"
                 slide_texts = await self._read_slides(slides, errors, client)
             else:
-                audio_path = await self._prepare_audio(url, workdir, errors, audio_details)
+                audio_path = await self._prepare_audio(
+                    url, workdir, errors, audio_details, expected_duration=info.get("duration")
+                )
                 if audio_path is not None:
                     transcription = await self._transcribe(audio_path, errors)
                     transcript = transcription.text
