@@ -878,3 +878,347 @@ async def test_summary_prompt_is_clean_and_summary_removes_meta_tags(database, c
     assert "Запрещены служебные пометки" in prompt
     assert "нет слайдов" in prompt
     assert "spoken words" in prompt
+
+
+# ---------------------------------------------------------------------------
+# TikTok separate-audio bug: muxed MP4 extraction, duration-mismatch
+# recovery and guaranteed 16 kHz mono normalization for Whisper.
+# ---------------------------------------------------------------------------
+def test_duration_mismatch_thresholds():
+    from app.services.video import _is_duration_mismatch
+
+    # Prod case: 99s clip, 599.48s separate audio track.
+    assert _is_duration_mismatch(599.48, 99) is True
+    assert _is_duration_mismatch(10.0, 99) is True
+    assert _is_duration_mismatch(99.3, 99) is False
+    assert _is_duration_mismatch(None, 99) is False
+    assert _is_duration_mismatch(599.48, None) is False
+    # Boundaries of audio > expected * 1.25 + 5 (128.75 for a 99s clip).
+    assert _is_duration_mismatch(128.7, 99) is False
+    assert _is_duration_mismatch(128.8, 99) is True
+
+
+def test_tiktok_audio_download_uses_muxed_mp4_not_separate_bestaudio(tmp_path, monkeypatch):
+    """TikTok never requests ``bestaudio`` / the separate ``format_id=audio``.
+
+    A muxed MP4 (video+audio) capped by MAX_VIDEO_BYTES is downloaded and
+    its audio track extracted by the ffmpeg postprocessor. Non-TikTok
+    downloads keep the old ``bestaudio/best`` behaviour untouched.
+    """
+    from app.services.video import (
+        MAX_AUDIO_BYTES,
+        MAX_VIDEO_BYTES,
+        VIDEO_FORMAT,
+        YtDlpDownloader,
+    )
+
+    captured: dict = {}
+
+    class FakeYDL:
+        def __init__(self, options):
+            captured.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            return {}
+
+    class FakeModule:
+        YoutubeDL = FakeYDL
+
+    downloader = YtDlpDownloader()
+    monkeypatch.setattr(downloader, "_load", lambda: FakeModule)
+
+    tiktok_url = "https://www.tiktok.com/@user/video/7291234567890"
+    assert downloader.download_audio(tiktok_url, tmp_path) is None
+    fmt = captured["format"]
+    assert "bestaudio" not in fmt
+    assert "[vcodec!=none]" in fmt
+    assert "[acodec!=none]" in fmt
+    assert "[ext=mp4]" in fmt
+    assert fmt.endswith("/worst[ext=mp4]/worst/best")
+    assert captured["max_filesize"] == MAX_VIDEO_BYTES
+    assert captured["noplaylist"] is True
+    assert captured["progress_hooks"]
+    postprocessor = captured["postprocessors"][0]
+    assert postprocessor["key"] == "FFmpegExtractAudio"
+    assert postprocessor["preferredcodec"] == "mp3"
+
+    # Non-TikTok audio download is unchanged.
+    captured.clear()
+    assert downloader.download_audio(VIDEO_URL, tmp_path) is None
+    assert captured["format"] == "bestaudio/best"
+    assert captured["max_filesize"] == MAX_AUDIO_BYTES
+
+    # The generic video download (also used for TikTok recovery) prefers a
+    # muxed, audio-bearing MP4 and falls back to ``worst`` variants.
+    captured.clear()
+    assert downloader.download_video(VIDEO_URL, tmp_path) is None
+    assert captured["format"] == VIDEO_FORMAT
+    assert "[vcodec!=none]" in captured["format"]
+    assert "[acodec!=none]" in captured["format"]
+    assert captured["format"].endswith("/worst[ext=mp4]/worst/best")
+    assert captured["max_filesize"] == MAX_VIDEO_BYTES
+
+
+@pytest.mark.asyncio
+async def test_tiktok_pipeline_extracts_audio_from_muxed_video_with_ffmpeg(
+    capture_paths, monkeypatch
+):
+    """TikTok pipeline: no ``download_audio``, speech comes from the video."""
+    from app.services import video as video_module
+    from app.services.video import VideoPipeline
+
+    recovered_payload = b"ID3" + b"\x00" * (8 * 1024)
+    extract_calls: list[str] = []
+
+    def fake_extract(source: Path, workdir: Path) -> Path:
+        extract_calls.append(Path(source).name)
+        target = Path(workdir) / "recovered.mp3"
+        target.write_bytes(recovered_payload)
+        return target
+
+    durations = {
+        "recovered.mp3": (99.3, True),
+        "audio.mp3": (599.48, True),
+        "video.mp4": (99.287, True),
+    }
+    monkeypatch.setattr(video_module, "_extract_audio_ffmpeg", fake_extract)
+    monkeypatch.setattr(
+        video_module, "_probe_audio", lambda path: durations.get(Path(path).name, (99.3, True))
+    )
+    normalize_calls: list[str] = []
+
+    def fake_normalize(path: Path, workdir: Path) -> Path:
+        normalize_calls.append(Path(path).name)
+        return Path(path)
+
+    monkeypatch.setattr(video_module, "_normalize_audio", fake_normalize)
+
+    info = {"title": "TikTok клип", "duration": 99, "uploader": "author"}
+    downloader = FakeDownloader(info=info, video_payload=b"\x00\x00\x00 ftypmp42")
+    router = FakeRouter()
+    pipeline = VideoPipeline(router, downloader=downloader, temp_dir=capture_paths[0])
+    result = await pipeline.run("https://www.tiktok.com/@user/video/123?token=SECRET-TOKEN")
+
+    assert extract_calls == ["video.mp4"]
+    assert "download_audio" not in downloader.calls
+    assert "download_video" in downloader.calls
+    assert normalize_calls == ["recovered.mp3"]
+    audio = result.metadata["audio"]
+    assert audio["status"] == "recovered"
+    assert audio["source"] == "ffmpeg-video"
+    assert audio["duration_seconds"] == 99.3
+    assert audio["video_duration_seconds"] == 99
+    assert result.transcript == "spoken words"
+    assert router.calls[0] == ("audio", recovered_payload)
+    assert router.audio_kwargs[0]["audio_filename"] == "audio.mp3"
+    assert list(capture_paths[0].iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_duration_mismatch_recovers_audio_from_video(
+    capture_paths, monkeypatch, caplog
+):
+    """99s video vs 599.5s downloaded audio -> re-extract from the video."""
+    import logging
+
+    from app.services import video as video_module
+    from app.services.video import VideoPipeline
+
+    recovered_payload = b"ID3" + b"\x01" * (8 * 1024)
+    extract_calls: list[str] = []
+
+    def fake_extract(source: Path, workdir: Path) -> Path:
+        extract_calls.append(Path(source).name)
+        target = Path(workdir) / "recovered.mp3"
+        target.write_bytes(recovered_payload)
+        return target
+
+    durations = {
+        "audio.mp3": (599.48, True),
+        "recovered.mp3": (99.287, True),
+        "video.mp4": (99.287, True),
+    }
+    monkeypatch.setattr(video_module, "_extract_audio_ffmpeg", fake_extract)
+    monkeypatch.setattr(
+        video_module, "_probe_audio", lambda path: durations.get(Path(path).name, (99.3, True))
+    )
+    monkeypatch.setattr(video_module, "_normalize_audio", lambda path, workdir: Path(path))
+    caplog.set_level(logging.WARNING, logger="app.services.video")
+
+    info = {"title": "Клип", "duration": 99, "uploader": "author"}
+    downloader = FakeDownloader(info=info, video_payload=b"\x00\x00\x00 ftypmp42")
+    router = FakeRouter()
+    pipeline = VideoPipeline(router, downloader=downloader, temp_dir=capture_paths[0])
+    result = await pipeline.run(VIDEO_URL + "&token=SECRET-TOKEN")
+
+    assert "download_audio" in downloader.calls
+    assert "download_video" in downloader.calls
+    assert extract_calls == ["video.mp4"]
+    audio = result.metadata["audio"]
+    assert audio["status"] == "recovered"
+    assert audio["source"] == "ffmpeg-video"
+    assert audio["duration_seconds"] == 99.287
+    assert audio["video_duration_seconds"] == 99
+    assert audio["reason"] == "duration_mismatch"
+    assert audio["recovery_reason"] == "duration_mismatch"
+    # The recovered track (not the 599s separate audio) went to Whisper.
+    assert router.calls[0] == ("audio", recovered_payload)
+    assert result.transcript == "spoken words"
+    assert "duration_mismatch" in caplog.text
+    assert "SECRET-TOKEN" not in caplog.text
+    assert list(capture_paths[0].iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_matching_duration_does_not_redownload_video(capture_paths, monkeypatch):
+    """99s video vs 99.3s audio: accepted as-is, video is never downloaded."""
+    from app.services import video as video_module
+    from app.services.video import VideoPipeline
+
+    extract_calls: list[str] = []
+
+    def fake_extract(source: Path, workdir: Path) -> Path:
+        extract_calls.append(Path(source).name)
+        target = Path(workdir) / "recovered.mp3"
+        target.write_bytes(AUDIO_PAYLOAD)
+        return target
+
+    durations = {"audio.mp3": (99.3, True), "recovered.mp3": (99.3, True)}
+    monkeypatch.setattr(video_module, "_extract_audio_ffmpeg", fake_extract)
+    monkeypatch.setattr(
+        video_module, "_probe_audio", lambda path: durations.get(Path(path).name, (99.3, True))
+    )
+    normalize_calls: list[str] = []
+
+    def fake_normalize(path: Path, workdir: Path) -> Path:
+        normalize_calls.append(Path(path).name)
+        return Path(path)
+
+    monkeypatch.setattr(video_module, "_normalize_audio", fake_normalize)
+
+    info = {"title": "Клип", "duration": 99, "uploader": "author"}
+    # A video payload exists, so an erroneous recovery would succeed —
+    # the assertions below prove it was never even attempted.
+    downloader = FakeDownloader(info=info, video_payload=b"\x00\x00\x00 ftypmp42")
+    router = FakeRouter()
+    pipeline = VideoPipeline(router, downloader=downloader, temp_dir=capture_paths[0])
+    result = await pipeline.run(VIDEO_URL)
+
+    assert "download_audio" in downloader.calls
+    assert "download_video" not in downloader.calls
+    assert extract_calls == []
+    # Normalization still runs on the downloaded .mp3 before Whisper.
+    assert normalize_calls == ["audio.mp3"]
+    audio = result.metadata["audio"]
+    assert audio["status"] == "ok"
+    assert audio["source"] == "yt-dlp"
+    assert audio["duration_seconds"] == 99.3
+    assert audio["video_duration_seconds"] == 99
+    assert audio.get("reason") is None
+    assert result.transcript == "spoken words"
+    assert list(capture_paths[0].iterdir()) == []
+
+
+def test_normalize_audio_converts_existing_mp3_to_16khz_mono(tmp_path, monkeypatch):
+    """An .mp3 at 44.1 kHz stereo is re-encoded explicitly (no shell)."""
+    import subprocess
+
+    from app.services import video as video_module
+
+    source = tmp_path / "audio.mp3"
+    source.write_bytes(AUDIO_PAYLOAD)
+    monkeypatch.setattr(video_module, "_probe_audio_format", lambda path: (44100, 2))
+
+    calls: list[tuple] = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        Path(args[-1]).write_bytes(b"ID3" + b"\x00" * 1024)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(video_module.subprocess, "run", fake_run)
+    result = video_module._normalize_audio(source, tmp_path)
+
+    assert result == tmp_path / "normalized.mp3"
+    assert result.is_file()
+    assert result.parent == tmp_path
+    args, kwargs = calls[0]
+    assert args[0] == "ffmpeg"
+    assert str(source) in args
+    assert str(result) in args
+    assert "-vn" in args
+    assert args[args.index("-ar") + 1] == "16000"
+    assert args[args.index("-ac") + 1] == "1"
+    assert args[args.index("-b:a") + 1] == "128k"
+    assert kwargs.get("shell") in (None, False)
+    assert kwargs.get("timeout")
+
+    # Already 16 kHz mono: kept as-is, ffmpeg is not called at all.
+    calls.clear()
+    monkeypatch.setattr(video_module, "_probe_audio_format", lambda path: (16000, 1))
+    assert video_module._normalize_audio(source, tmp_path) == source
+    assert calls == []
+
+
+def test_normalize_audio_keeps_original_when_ffmpeg_fails(tmp_path, monkeypatch):
+    import subprocess
+
+    from app.services import video as video_module
+
+    source = tmp_path / "audio.mp3"
+    source.write_bytes(AUDIO_PAYLOAD)
+    monkeypatch.setattr(video_module, "_probe_audio_format", lambda path: (48000, 2))
+
+    def failing_run(args, **kwargs):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(video_module.subprocess, "run", failing_run)
+    assert video_module._normalize_audio(source, tmp_path) == source
+    assert not (tmp_path / "normalized.mp3").exists()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_sends_normalized_mp3_to_whisper(capture_paths, monkeypatch):
+    """Even when the download already is .mp3, Whisper gets the normalized file."""
+    from app.services import video as video_module
+    from app.services.video import VideoPipeline
+
+    normalized_payload = b"ID3" + b"\x02" * (4 * 1024)
+    normalize_calls: list[str] = []
+
+    def fake_normalize(path: Path, workdir: Path) -> Path:
+        assert Path(path).suffix == ".mp3"  # source already is an mp3
+        normalize_calls.append(Path(path).name)
+        target = Path(workdir) / "normalized.mp3"
+        target.write_bytes(normalized_payload)
+        return target
+
+    durations = {"audio.mp3": (99.3, True), "normalized.mp3": (99.3, True)}
+    monkeypatch.setattr(video_module, "_normalize_audio", fake_normalize)
+    monkeypatch.setattr(
+        video_module, "_probe_audio", lambda path: durations.get(Path(path).name, (99.3, True))
+    )
+
+    info = {"title": "Клип", "duration": 99, "uploader": "author"}
+    downloader = FakeDownloader(info=info, video_payload=b"\x00\x00\x00 ftypmp42")
+    router = FakeRouter()
+    pipeline = VideoPipeline(router, downloader=downloader, temp_dir=capture_paths[0])
+    result = await pipeline.run(VIDEO_URL)
+
+    assert normalize_calls == ["audio.mp3"]
+    assert "download_video" not in downloader.calls
+    assert router.calls[0] == ("audio", normalized_payload)
+    audio = result.metadata["audio"]
+    assert audio["extension"] == ".mp3"
+    assert audio["mime_type"] == "audio/mpeg"
+    assert audio["bytes"] == len(normalized_payload)
+    assert audio["duration_seconds"] == 99.3
+    assert audio["video_duration_seconds"] == 99
+    assert result.transcript == "spoken words"
+    assert list(capture_paths[0].iterdir()) == []
