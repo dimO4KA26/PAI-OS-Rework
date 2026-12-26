@@ -1222,3 +1222,224 @@ async def test_pipeline_sends_normalized_mp3_to_whisper(capture_paths, monkeypat
     assert audio["video_duration_seconds"] == 99
     assert result.transcript == "spoken words"
     assert list(capture_paths[0].iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Clean video card: list summary, generic title replacement, no bare URL
+# in summary/description/content (prod TikTok #7723288837308370215 case).
+# ---------------------------------------------------------------------------
+def test_summary_text_helper_handles_string_list_and_url():
+    from app.services.video import _summary_text
+
+    # Plain string stays as-is (existing cards/tests rely on this).
+    assert _summary_text("Главная мысль видео") == "Главная мысль видео"
+    # JSON-array summary: at most four compact bullets, blanks skipped,
+    # pre-existing markers are not doubled.
+    assert _summary_text(
+        [" Первая мысль ", "", "• Вторая мысль.", "- Третья мысль.", "Четвёртая.", "Пятая лишняя."]
+    ) == "• Первая мысль\n• Вторая мысль.\n• Третья мысль.\n• Четвёртая."
+    assert _summary_text("• Раз\n• Два\n• Три\n• Четыре\n• Пять") == (
+        "• Раз\n• Два\n• Три\n• Четыре"
+    )
+    # A bare URL is never a summary.
+    assert _summary_text(VIDEO_URL) == ""
+    assert _summary_text([VIDEO_URL, "  "]) == ""
+    assert _summary_text(None) == ""
+    assert _summary_text(123) == ""
+
+
+def test_generic_video_title_and_truncation_helpers():
+    from app.services.video import _is_generic_video_title, _truncate_video_title
+
+    for title in (
+        "",
+        "   ",
+        VIDEO_URL,
+        "TikTok video #7723288837308370215",
+        "TikTok video #123",
+        "Instagram video #987654321",
+        "Instagram post",
+        "YouTube video #42",
+        "tiktok video",
+        "#7723288837308370215",
+        "Видео",
+    ):
+        assert _is_generic_video_title(title) is True, title
+
+    for title in (
+        "Настоящий заголовок видео о пасте",
+        "TikTok video: как приготовить пасту дома",
+        "Instagram reel про утреннюю зарядку за пять минут",
+    ):
+        assert _is_generic_video_title(title) is False, title
+
+    long_text = (
+        "Это очень длинное описание видео о том, как приготовить пасту дома "
+        "быстро и вкусно без лишних продуктов и сложных шагов на каждый день."
+    )
+    truncated = _truncate_video_title(long_text)
+    assert len(truncated) <= 120
+    assert truncated.endswith("…")
+    assert long_text.startswith(truncated[:-1])
+
+    with_sentence = "Первое предложение про вкусную домашнюю пасту готово. " + (
+        "Второе предложение "
+    ) * 12
+    cut = _truncate_video_title(with_sentence)
+    assert len(cut) <= 120
+    assert cut == "Первое предложение про вкусную домашнюю пасту готово."
+
+
+@pytest.mark.asyncio
+async def test_summary_list_becomes_bullets_and_never_falls_back_to_url(database, capture_paths):
+    capture_id = await create_capture(database, {"url": VIDEO_URL, "text": VIDEO_URL})
+    info = {"title": "Полезный клип", "description": "", "duration": 42, "uploader": "author"}
+    router = FakeRouter(
+        summary={
+            "description": "Короткое описание видео.",
+            "summary": [" Первая мысль ", "", "Вторая мысль.", "Третья мысль.", "Четвёртая."],
+            "tags": ["учёба"],
+        }
+    )
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router,
+            settings=Settings(),
+            temp_dir=capture_paths[0],
+            downloader=FakeDownloader(info=info),
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.summary == "• Первая мысль\n• Вторая мысль.\n• Третья мысль.\n• Четвёртая."
+    assert VIDEO_URL not in entry.summary
+    assert entry.metadata_json["summary"] == entry.summary
+    assert entry.metadata_json["description"] == "Короткое описание видео."
+    assert VIDEO_URL not in entry.content
+
+
+@pytest.mark.asyncio
+async def test_generic_tiktok_title_is_replaced_by_short_description(database, capture_paths):
+    tiktok_url = "https://www.tiktok.com/@user/video/7723288837308370215"
+    capture_id = await create_capture(database, {"url": tiktok_url})
+    info = {
+        "title": "TikTok video #7723288837308370215",
+        "description": "Авторское описание про пасту",
+        "duration": 42,
+        "uploader": "author",
+    }
+    router = FakeRouter(
+        summary={
+            "description": (
+                "Это очень длинное описание видео о том, как приготовить пасту дома "
+                "быстро и вкусно без лишних продуктов и сложных шагов на каждый день."
+            ),
+            "summary": ["Сварить пасту.", "Сделать соус."],
+            "tags": ["паста"],
+        }
+    )
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router,
+            settings=Settings(),
+            temp_dir=capture_paths[0],
+            downloader=FakeDownloader(info=info),
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.title != "TikTok video #7723288837308370215"
+    assert len(entry.title) <= 120
+    assert entry.title.startswith("Это очень длинное описание видео о том")
+    assert entry.title.endswith("…")
+    assert entry.summary == "• Сварить пасту.\n• Сделать соус."
+
+
+@pytest.mark.asyncio
+async def test_real_youtube_title_is_not_overwritten(database, capture_paths):
+    capture_id = await create_capture(database, {"url": VIDEO_URL})
+    info = {
+        "title": "Настоящий заголовок видео о пасте",
+        "description": "Описание автора",
+        "duration": 42,
+        "uploader": "author",
+    }
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            FakeRouter(),
+            settings=Settings(),
+            temp_dir=capture_paths[0],
+            downloader=FakeDownloader(info=info),
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert entry.title == "Настоящий заголовок видео о пасте"
+
+
+@pytest.mark.asyncio
+async def test_text_hint_single_url_never_becomes_summary_or_description(database, capture_paths):
+    capture_id = await create_capture(database, {"url": VIDEO_URL, "text": VIDEO_URL})
+    info = {"title": "Полезный клип", "description": "", "duration": 42, "uploader": "author"}
+    router = FakeRouter(
+        summary={"description": VIDEO_URL, "summary": VIDEO_URL, "tags": []}
+    )
+    await process(
+        database,
+        capture_id,
+        VideoCaptureProcessor(
+            router,
+            settings=Settings(),
+            temp_dir=capture_paths[0],
+            downloader=FakeDownloader(info=info),
+        ),
+    )
+    entry = await entry_for(database, capture_id)
+    assert VIDEO_URL not in entry.summary
+    assert entry.summary == "spoken words"  # transcript fallback, not the link
+    assert entry.metadata_json["description"] != VIDEO_URL
+    assert VIDEO_URL not in (entry.metadata_json["description"] or "")
+    assert VIDEO_URL not in entry.content
+
+
+@pytest.mark.asyncio
+async def test_video_content_has_no_duplicate_url_and_keeps_user_note(database, capture_paths):
+    # Link alone: content is only the clean transcript.
+    only_url_id = await create_capture(database, {"url": VIDEO_URL, "text": VIDEO_URL})
+    await process(
+        database,
+        only_url_id,
+        VideoCaptureProcessor(
+            FakeRouter(),
+            settings=Settings(),
+            temp_dir=capture_paths[0],
+            downloader=FakeDownloader(),
+        ),
+    )
+    only_url_entry = await entry_for(database, only_url_id)
+    assert only_url_entry.content == "spoken words"
+    assert only_url_entry.metadata_json["transcript"] == "spoken words"
+
+    # Link + user note: the bare URL is removed, the note stays ahead of
+    # the transcript, and metadata["transcript"] is preserved unchanged.
+    note_id = await create_capture(
+        database,
+        {"url": VIDEO_URL, "text": f"{VIDEO_URL}\n\nМой комментарий к видео"},
+    )
+    await process(
+        database,
+        note_id,
+        VideoCaptureProcessor(
+            FakeRouter(),
+            settings=Settings(),
+            temp_dir=capture_paths[0],
+            downloader=FakeDownloader(),
+        ),
+    )
+    note_entry = await entry_for(database, note_id)
+    assert VIDEO_URL not in (note_entry.content or "")
+    assert note_entry.content == "Мой комментарий к видео\n\nspoken words"
+    assert note_entry.metadata_json["transcript"] == "spoken words"
